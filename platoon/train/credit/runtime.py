@@ -1,15 +1,18 @@
 """What the run calls of the environment entries' credit estimators (RFC 0021, section 6), beside the API an estimator
 is written against (:mod:`platoon.train.credit.api`): its ``assign`` over a group, under its time limit
-(:func:`assign_credit`); its ``settle`` as the run files the group (:func:`settle_credit`); and its state in a full
-checkpoint (:func:`credit_states`, :func:`load_credit_states`).  An estimator that raises in any of them, or whose
-``assign`` does not return in time, stops the run with a :class:`CreditEstimatorError` that names it, its entry and
-the group: a group it could not credit is never trained otherwise, nor counted as a failed rollout.  The one exception
-is a policy's scoring that failed (:class:`~platoon.train.credit.api.ScoringFailed`: a teacher's service that raised
-or did not answer in time), which :func:`assign_credit` lets through: the group fails, and the run goes on.
+(:func:`assign_credit`); its ``settle`` as the run files the group (:func:`settle_credit`); its state in a full
+checkpoint (:func:`credit_states`, :func:`load_credit_states`); for the warnings of a config's entries, whether the
+estimator an entry names credits a group of one member (:func:`credits_single_members`); and, for the steps, whether
+they log their metrics by agent role (:func:`steps_log_by_role`).  An estimator that raises in any of them, or whose
+``assign`` does not return in time, stops the run with a :class:`CreditEstimatorError` that names it, its entry and the
+group: a group it could not credit is never trained otherwise, nor counted as a failed rollout.  The one exception is
+a policy's scoring that failed (:class:`~platoon.train.credit.api.ScoringFailed`: a teacher's service that raised or
+did not answer in time), which :func:`assign_credit` lets through: the group fails, and the run goes on.  A training
+group whose agents name spans that its credit does not read stops the run too (:func:`refuse_unread_spans`).
 
-This module is part of the training code's contract (``tests/train/test_layers.py``): the rollout source, the runner
-and the checkpoint saves, which are generic code, call the estimators through it.  It imports neither Tinker nor
-torch.
+This module is part of the training code's contract (``tests/train/test_layers.py``): the rollout source, the runner,
+the checkpoint saves and the entries' settings, which are generic code, call the estimators through it.  It imports
+neither Tinker nor torch.
 """
 
 from __future__ import annotations
@@ -17,7 +20,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import Mapping
+import sys
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -30,7 +34,8 @@ CREDIT_KEY = "credit"
 
 
 class CreditEstimatorError(RuntimeError):
-    """A credit estimator that raised, or whose ``assign`` did not return in time: the run stops with it."""
+    """A credit estimator that raised, or whose ``assign`` did not return in time, or a training group whose agents name
+    spans that its credit does not read: the run stops with it."""
 
 
 @dataclass(frozen=True)
@@ -71,6 +76,28 @@ async def assign_credit(estimator: Any, group: CreditGroup) -> Credit:
         what = f"assign(group) {what}, on task {group.task_id}"
         raise CreditEstimatorError(f"{_named(estimator, group.entry)}: {what}") from exc
     return Credit(estimator, group, samples)
+
+
+def refuse_unread_spans(estimator: Any, entry: str | None, task_id: str | None, results: Sequence[Any]) -> None:
+    """Stop the run, with a :class:`CreditEstimatorError`, when an agent of the group of task ``task_id`` names spans
+    (``AgentTag.spans``, among its members' tags, ``results``) and the group's credit does not read them: its entry's
+    ``estimator`` does not say ``reads_spans``, or the entry has none (None: the workflow's own credit).  That credit
+    would train every call of the agent on the agent's own reward, which its spans say it did not earn whole.  The
+    workflow asks it of its training groups alone: an evaluation's group trains nothing."""
+
+    if getattr(estimator, "reads_spans", False):
+        return
+    for result in results:
+        for tag in result.agents or ():
+            if tag.spans is not None:
+                if estimator is not None:
+                    credit = _named(estimator, entry)
+                else:
+                    credit = "the workflow's own credit" + (f" of environments[{entry}]" if entry is not None else "")
+                raise CreditEstimatorError(
+                    f"{credit} reads no spans, and agent {tag.agent_id}'s trajectory names spans (misc['spans']), on "
+                    f"task {task_id}: credit the entry with an estimator that reads them (reads_spans), such as keyed"
+                )
 
 
 def settle_credit(output: Any) -> None:
@@ -131,6 +158,39 @@ def load_credit_states(workflow: Any, saved: Mapping[str, Any] | None) -> None:
         except Exception as exc:
             what = f"load_state(state) raised {type(exc).__name__}: {exc}"
             raise CreditEstimatorError(f"{_named(estimator, entry)}: {what}") from exc
+
+
+def credits_single_members(ref: str | None) -> bool:
+    """Whether the credit estimator a config names (an entry's ``credit``) can give a group of one member advantages
+    other than 0, as its class says (``credits_single_members``), importing nothing: core's from the registry's table
+    (:data:`~platoon.train.credit.registry.CORE_SINGLE_MEMBER_CREDIT`); False without one, and for one this process has
+    not loaded: a name a package registers, before the package is imported, or a ``module:Class`` whose module is not
+    imported."""
+
+    from platoon.extensions import ExtensionError
+    from platoon.train.credit.registry import (
+        BUILTIN_CREDIT_ESTIMATORS,
+        CORE_SINGLE_MEMBER_CREDIT,
+        resolve_credit_estimator,
+    )
+
+    if not ref or (":" in ref and ref.partition(":")[0] not in sys.modules):
+        return False
+    if ref in BUILTIN_CREDIT_ESTIMATORS:
+        return ref in CORE_SINGLE_MEMBER_CREDIT
+    try:
+        cls = resolve_credit_estimator(ref)
+    except ExtensionError:
+        return False
+    return getattr(cls, "credits_single_members", False) is True
+
+
+def steps_log_by_role(workflow: Any) -> bool:
+    """Whether the run's steps log their metrics by agent role (:mod:`platoon.train.step.roles`): an estimator of
+    ``workflow``'s entries credits each role of its trees apart, as its class says (``logs_by_role``, which ``roles``
+    sets, and so does a class of its own that derives from it, however a config names it)."""
+
+    return any(getattr(estimator, "logs_by_role", False) is True for estimator in _estimators(workflow).values())
 
 
 def _named(estimator: Any, entry: str | None) -> str:

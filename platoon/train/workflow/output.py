@@ -160,6 +160,15 @@ class PolicyGroupOutput:
             rows.setdefault(sample.policy, []).append(sample.datum)
         return rows
 
+    def row_roles(self) -> Mapping[str, Sequence[str | None]]:
+        """The role of the agent of each of its rows, by the policy each trains, in the order of :meth:`rows`: what a
+        step reads to log its metrics by role (:mod:`platoon.train.step.roles`)."""
+
+        roles: dict[str, list[str | None]] = {}
+        for sample in self.samples:
+            roles.setdefault(sample.policy, []).append(sample.role)
+        return roles
+
     def __len__(self) -> int:
         """Its rows, of every policy."""
 
@@ -402,6 +411,7 @@ def _encode_policy_group_output(output: PolicyGroupOutput) -> dict[str, Any]:
                 "role": sample.role,
                 "trajectory_id": sample.trajectory_id,
                 "depth": sample.depth,
+                "calls": [list(call) for call in sample.calls],
             }
             for sample in output.samples
         ],
@@ -436,6 +446,7 @@ def _decode_policy_group_output(data: Mapping[str, Any]) -> PolicyGroupOutput:
                 role=sample["role"],
                 trajectory_id=sample["trajectory_id"],
                 depth=sample["depth"],
+                calls=tuple((str(call_id), int(start), int(end)) for call_id, start, end in sample.get("calls", ())),
             )
             for sample in data["samples"]
         ),

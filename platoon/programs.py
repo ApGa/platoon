@@ -13,6 +13,9 @@ async def solve_then_check(ep: pt.EpisodeContext) -> pt.Outcome:
     ep.add_finalizer(my_reward_shaping)              # runs on the built TrajectoryCollection
     return await ep.grade()
 ```
+
+A program may refuse an entry it cannot run when the config loads, with ``check=`` (RFC 0016, section 3), rather than
+in every rollout once training has started.
 """
 
 from __future__ import annotations
@@ -39,6 +42,7 @@ if TYPE_CHECKING:
     from platoon.harness.agent import AgentResult, ModelEndpoint
     from platoon.harness.inline import InlineRuntime
     from platoon.harness.verify import SubagentBehaviorJudge
+    from platoon.options import CheckContext
     from platoon.task import Task
     from platoon.train.components import EnvironmentRoute
     from platoon.trajectory import TrajectoryCollection
@@ -149,6 +153,9 @@ class EpisodeContext(Protocol):
 
 # An episode program: ``async def program(ep: EpisodeContext) -> Outcome``.
 EpisodeProgram = Callable[[EpisodeContext], Awaitable["Outcome"]]
+# A program's load-time check: ``check(options, ctx)``, which raises ``ValueError`` saying why the program cannot run
+# the entry (``ctx``: ``pt.CheckContext``).
+ProgramCheck = Callable[[Mapping[str, Any], "CheckContext"], None]
 # The attribute the decorator sets on the function it registers.
 PROGRAM_ATTRIBUTE = "__platoon_program__"
 
@@ -159,13 +166,15 @@ class RegisteredProgram:
     environment entry that runs it and names no root role of its own (``root_role``; None: ``policy``).
 
     A ``module:attr`` reference to a function that ``@pt.program`` did not register resolves to a record named
-    by that reference, with no version and no root role.
+    by that reference, with no version, no root role and no check.
     """
 
     name: str
     version: str
     fn: EpisodeProgram = field(repr=False, compare=False)
     root_role: str | None = None
+    # Its load-time check (``@pt.program(check=...)``), None without one.
+    check: ProgramCheck | None = field(default=None, repr=False, compare=False)
 
     @property
     def ref(self) -> str:
@@ -183,7 +192,7 @@ _programs: dict[str, RegisteredProgram] = {}
 
 
 def program(
-    name: str, *, version: str = "1", root_role: str | None = None
+    name: str, *, version: str = "1", root_role: str | None = None, check: ProgramCheck | None = None
 ) -> Callable[[EpisodeProgram], EpisodeProgram]:
     """Register the decorated ``async def fn(ep: EpisodeContext) -> Outcome`` as episode program ``name@version``.
 
@@ -198,6 +207,12 @@ def program(
     tools, of the agent ``ep.run()`` runs.  Without one the root's role is ``policy``.  The config still binds each
     role to its policy: a program names a role, never a policy.  No root takes ``verifier`` or ``judge``, the roles of
     the agents platoon opens to judge others.
+
+    ``check(options, ctx)`` raises ``ValueError`` saying why the program cannot run an entry: it runs when the config
+    loads, for each entry that names the program and each phase the command runs (``ctx``, a ``pt.CheckContext``), so
+    that ``platoon train``, ``eval``, ``rollout`` and ``config validate`` refuse the config (exit 78), naming the entry
+    and the phase, before anything runs.  It reads the config only, and must be quick.  ``options`` is the empty
+    mapping: a program declares no options yet (RFC 0016, section 1).
     """
 
     extensions.check_name(name, what="program")
@@ -209,12 +224,14 @@ def program(
             f"@program({name!r}): root_role {root_role!r} is the role of agents platoon opens to judge others, which "
             "never train, so no root takes it: give the program's roots a role of their own"
         )
+    if check is not None and not callable(check):
+        raise TypeError(f"@program({name!r}, check=...) takes a callable check(options, ctx), got {check!r}")
 
     def decorate(fn: EpisodeProgram) -> EpisodeProgram:
         if not inspect.iscoroutinefunction(fn):
             raise TypeError(f"@program({name!r}) needs an async function, got {fn!r}")
         extensions.check_registration("program", name, module=getattr(fn, "__module__", None))
-        record = RegisteredProgram(name=name, version=version, fn=fn, root_role=root_role)
+        record = RegisteredProgram(name=name, version=version, fn=fn, root_role=root_role, check=check)
         register_program(record)
         setattr(fn, PROGRAM_ATTRIBUTE, record)
         return fn
@@ -246,8 +263,9 @@ def registered_programs() -> list[RegisteredProgram]:
         return [_programs[ref] for ref in sorted(_programs)]
 
 
-# Modules whose import registers built-in programs besides ``single``.
-BUILTIN_PROGRAM_MODULES = ("platoon.gym",)
+# Modules whose import registers built-in programs besides ``single``.  Each is imported with no ``try``, so none may
+# import an optional dependency when it is imported.
+BUILTIN_PROGRAM_MODULES = ("platoon.gym", "platoon.harness.builtin.platoon_harness")
 
 
 @functools.cache
@@ -257,7 +275,7 @@ def _import_builtin_programs() -> None:
 
 
 def builtin_programs() -> list[RegisteredProgram]:
-    """Core's programs (``single``, ``gym``)."""
+    """Core's programs (``single``, ``gym``, ``platoon-harness``)."""
 
     _import_builtin_programs()
     return [record for record in registered_programs() if extensions.is_core_module(record.fn.__module__)]
@@ -267,10 +285,10 @@ def resolve_program(ref: str) -> RegisteredProgram:
     """The program ``ref`` names: ``name[@version]``, or ``module:attr`` (imported, which also registers the
     module's decorators).
 
-    A name is core's (``single``, ``gym``), an installed ``platoon.programs`` entry point's (loaded the first time
-    it is named, after its compatibility check), or one a ``package`` module registered.  A bare name must have a
-    single registered version.  Raises :class:`~platoon.extensions.ExtensionError` (a ``ValueError``) when
-    nothing, or more than one program, matches.
+    A name is core's (``single``, ``gym``, ``platoon-harness``), an installed ``platoon.programs`` entry point's
+    (loaded the first time it is named, after its compatibility check), or one a ``package`` module registered.  A bare
+    name must have a single registered version.  Raises :class:`~platoon.extensions.ExtensionError` (a
+    ``ValueError``) when nothing, or more than one program, matches.
     """
 
     if ":" in ref:
@@ -430,6 +448,7 @@ class Episode:
                 harness_ref=self.harness_ref or "harness",
                 on_harness_exit=self.route.on_harness_exit,
                 gateway_errors=self.root.gateway_errors,
+                budget_exhausted=self.root.budget_exhausted,
             )
             if failed is not None:
                 return failed
@@ -479,6 +498,7 @@ __all__ = [
     "EpisodeProgram",
     "Finalizer",
     "PROGRAM_ATTRIBUTE",
+    "ProgramCheck",
     "RegisteredProgram",
     "SNAPSHOT_REASON",
     "accept_entry_point",

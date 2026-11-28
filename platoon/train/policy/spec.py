@@ -273,6 +273,19 @@ def horizon_bound(config: Any) -> int | None:
     return min(bounded) if bounded else None
 
 
+def own_staleness_bounds(config: Any) -> dict[PolicyId, int]:
+    """The trained policies whose rows have a staleness bound of their own, each with it, by id: a ``policies:``
+    entry's ``max_staleness``, which the stale filter judges the policy's rows of every entry by in place of the
+    entry's bound.  Main's rows always take their entry's, so main is never here."""
+
+    declared = _declared(config)
+    return {
+        policy: declared[policy].max_staleness
+        for policy in trained_policies(config)[1:]
+        if getattr(declared[policy], "max_staleness", None) is not None
+    }
+
+
 # A policy's id: a lowercase letter, then lowercase letters, digits, ``_`` and ``-``, 32 characters at most.
 POLICY_ID = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 # The role of a root agent whose environment entry and program name none (environments[].agents.root_role), as
@@ -493,19 +506,20 @@ def workflow_problems(config: Any, workflow_cls: Any, reference: str) -> list[st
 
 def policy_warnings(config: Any, *, resolve: bool = True) -> list[str]:
     """What loading warns of the config's ``policies:`` and ``agents:``, one line each: a frozen policy that no agent
-    samples and no entry's ``credit_options`` names (a teacher's), which the run opens and never uses; a policy
-    bound to the role ``policy``, which a root agent of that role never samples (it samples ``agents.policy``); a
-    role that looks like a misspelling of one of :data:`PLATOON_ROLES` (:func:`_role_typos`), and an entry's root
-    role that looks like a misspelling of a role ``agents.roles`` names or of platoon's (:func:`_root_role_typos`); a
-    role's tool pattern that matches no tool of the run's environments, when each declares its tools up front
-    (:func:`_tool_warnings`); and, stepping independently, a trained policy that saves no full checkpoint before the
-    run's end (:func:`_unsaved_policies`).  The entries' root roles include those their programs declare, which
-    resolving the programs may import, unless ``resolve`` is false (``platoon config validate --no-resolve``)."""
+    samples and no entry's ``credit_options`` names at any depth (a teacher's, or the policy of a role's KL term under
+    ``credit: roles``), which the run opens and never uses; a policy bound to the role ``policy``, which a root agent
+    of that role never samples (it samples ``agents.policy``); a role that looks like a misspelling of one of
+    :data:`PLATOON_ROLES` (:func:`_role_typos`), and an entry's root role that looks like a misspelling of a role
+    ``agents.roles`` names or of platoon's (:func:`_root_role_typos`); a role's tool pattern that matches no tool of
+    the run's environments, when each declares its tools up front (:func:`_tool_warnings`); and, stepping independently,
+    a trained policy that saves no full checkpoint before the run's end (:func:`_unsaved_policies`).  The entries' root
+    roles include those their programs declare, which resolving the programs may import, unless ``resolve`` is false
+    (``platoon config validate --no-resolve``)."""
 
     agents = agent_bindings(config)
     used = set(agents.sampled())
     for environment in getattr(config, "environments", None) or ():
-        used |= {value for value in (environment.credit_options or {}).values() if isinstance(value, str)}
+        used |= set(_named_texts(environment.credit_options or {}))
     lines = [
         f"policies.{policy}: no agent samples it (agents.roles) and no entry's credit_options names it, so the run "
         "opens it and never uses it"
@@ -527,6 +541,19 @@ def policy_warnings(config: Any, *, resolve: bool = True) -> list[str]:
         *_tool_warnings(config),
         *_unsaved_policies(config),
     ]
+
+
+def _named_texts(value: Any) -> list[str]:
+    """Every string ``value`` holds, in its mappings and lists at any depth: the names an entry's ``credit_options``
+    may give a policy by (``teacher``, ``by_role.<role>.kl.to``)."""
+
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, Mapping):
+        return [text for item in value.values() for text in _named_texts(item)]
+    if isinstance(value, list | tuple):
+        return [text for item in value for text in _named_texts(item)]
+    return []
 
 
 def _role_typos(config: Any, roots: Mapping[str, str]) -> list[str]:
