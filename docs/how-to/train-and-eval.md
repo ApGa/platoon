@@ -28,7 +28,7 @@ compute on the next.
 | `platoon viz tail\|replay\|show-dump ...` | Open the trajectory viewer on event files or saved trajectories |
 | `platoon config show\|validate CONFIG` | Print the merged config or check it |
 | `platoon harness list\|show NAME` | The harnesses (`platoon-codeact`, `platoon-react`, `platoon-bash`, `mini-swe-agent`, and the installed packages') |
-| `platoon program list\|show NAME` | The episode programs (`single`, `gym`, and the installed packages') |
+| `platoon program list\|show NAME` | The episode programs (`single`, `gym`, `platoon-harness`, and the installed packages') |
 | `platoon env list [CONFIG]\|show NAME` | The environment service schemes, the named environments, and the environments a config selects |
 | `platoon extensions list\|show NAME\|check` | The installed packages' components with their versions, one of them in detail, and what is wrong with them |
 | `platoon sandbox reap RUN_DIR` | Reap the sandboxes a run left running when its process was killed ([Long runs](#long-runs)) |
@@ -782,7 +782,7 @@ environments:
 | Estimator | What it does | Options |
 |---|---|---|
 | `group` | The workflow's own credit, as an estimator: each member's datums centered on its baseline from the group's completed root rewards, value for value | none |
-| `keyed` | Each agent's rows centered on the mean reward of the group's agents that share its key: under `[task, role]` the roots on the roots' mean and the subagents on the subagents', where `group` centers every agent on its rollout's root baseline | `key`: one or more of `task`, `policy`, `role` and `depth` (default `[task, policy, role]`); `leave_one_out` (default false): the mean of the other agents of its key, an agent alone in its key getting 0 |
+| `keyed` | Each agent's rows centered on the mean reward of the group's agents that share its key: under `[task, role]` the roots on the roots' mean and the subagents on the subagents', where `group` centers every agent on its rollout's root baseline. An agent whose trajectory names spans trains each scored span on its own reward less a share of the agent's baseline (below) | `key`: one or more of `task`, `policy`, `role` and `depth` (default `[task, policy, role]`); `leave_one_out` (default false): the mean of the other agents of its key, an agent alone in its key getting 0 and its spans, when they hold all of its credit, training against each other to a sum of 0 |
 | `reverse_kl` | On-policy distillation: a frozen teacher scores every token the student sampled, and each action token's advantage is the negative reverse KL between them ([Distill a frozen teacher](#distill-a-frozen-teacher-experimental)) | `teacher` (required): a frozen policy of `policies:`; `kl_coef` (default 1); `reward_coef` (default 0): the weight of the row's reward centered on its member's baseline |
 | `running` | Each scored agent's rows centered on running statistics of the groups that settled before it began sampling, by its role and the stratum of the task's columns, and divided by a running scale: groups of one rollout train. Needs a staleness bound ([Credit groups of one rollout](#credit-groups-of-one-rollout-experimental)) | `strata` (default none), `priors` (default none), `half_life` (default 4), `shrink` (default 8), `clip` (default 3), `cap_penalties` (default true) |
 | `roles` | Each agent role of the entry's trees credited by an estimator of its own, on the group's agents of that role, with an optional KL term and share of the advantage mass per role ([Credit each role of a tree apart](#credit-each-role-of-a-tree-apart-experimental)) | `by_role` (required): each role's `credit`, `options`, `share` and `kl` |
@@ -805,6 +805,17 @@ policy's scoring that fails (a teacher's service that raised or did not answer w
 fails only the group it was crediting, whose verdict is then `failed` and which trains nothing, counted under
 `credit/failures`.
 
+**Spans.** A program may credit parts of an agent's work apart, by naming spans of the agent's trajectory in its misc
+(`misc["spans"]`: some of its model calls each, with a reward of their own). `keyed` keeps its baseline over the
+agents' own rewards, and trains each call of an agent's scored span on that span's reward less the agent's baseline
+shared equally by its scored spans, and every other call of the agent on nothing: so a span that holds all of an
+agent's credit trains as the agent would, and an agent's advantage does not depend on how many spans its credit was
+cut into. An agent whose trajectory names no spans trains as before. A training group whose agents name spans stops
+the run under any credit that does not read them (an estimator without `reads_spans`, such as `group`, or an entry
+without `credit`), with an error that names the agent, since that credit would train every call on the agent's reward.
+An evaluation's group trains nothing, so it runs whatever its agents name (a train script that builds its
+evaluation's `GroupRolloutWorkflow` itself sets its `phase` to `eval`, as `platoon train` does).
+
 **What loads.** The estimator resolves when the config loads (core's names, then names the entries' packages register,
 then `module:Class`), its options are checked against its schema and its `check` runs: an unknown name, an option it
 does not take or a refused check stops `platoon train` and `platoon config validate` with exit code 78. So does an
@@ -819,10 +830,14 @@ keeps its advantages, and the resume trains it with them. An estimator with stat
 as each group is filed, and each full checkpoint saves it with the groups it keeps (`loop_state.credit`), so a resume
 takes up both; a resume whose entry names another estimator than the one that saved the state starts it afresh, with a
 warning. Credit metrics go with the group, recorded in the step that trains it: `keyed` logs
-`credit/keyed/baselines` (the keys a group's agents fell into) and `credit/agent_advantage/abs_avg`, beside the
-`credit/baseline/*` of the workflow's own credit; `running` logs `credit/running/*`
-([below](#credit-groups-of-one-rollout-experimental)), and `roles` each role's estimator's under `credit/roles/<role>/`
-with `credit/role_*` of its own ([further below](#credit-each-role-of-a-tree-apart-experimental)).
+`credit/keyed/baselines` (the keys a group's agents fell into), `credit/agent_advantage/abs_avg` (over its scored
+agents' own advantages) and `credit/token_advantage/abs_avg` (over its action tokens, those that train nothing
+included: the size of what they train with, which the agents' no longer says once spans cut an agent's credit), and
+for a group whose scored agents name spans `credit/keyed/unscored_tokens` (their action tokens in no scored span, which
+train nothing but still count in the loss's normalization), beside the `credit/baseline/*` of the workflow's own credit;
+`running` logs `credit/running/*` ([below](#credit-groups-of-one-rollout-experimental)), and `roles` each role's
+estimator's under `credit/roles/<role>/` with `credit/role_*` of its own
+([further below](#credit-each-role-of-a-tree-apart-experimental)).
 
 ## Credit groups of one rollout (experimental)
 
@@ -1080,9 +1095,12 @@ agents:
 - **Which agent samples which policy.** The root agent samples `agents.policy`, `main` without it (a policy the run
   trains). An agent its harness or program opens with a role (`ctx.agents.spawn(..., role=...)`, `POST
   /v1/platoon/agents {"role": ...}`, an episode program's judge) samples that role's policy for its whole life, and
-  `agents.policy` when `agents.roles` names none for its role. A request never
-  picks a policy, and only text crosses between policies: each agent renders, samples and parses with its own policy's
-  renderer and tokenizer.
+  `agents.policy` when `agents.roles` names none for its role. A harness in a task sandbox, whose agent key code the
+  policy runs can read, mints no `judge` agent (HTTP 403), whose calls would sample the judge's policy and never
+  train. It still mints agents of other roles, and one whose role `agents.roles` binds to the judge's policy samples
+  that policy, as a frozen helper does. Harnesses on the rollout host and programs open judges as before. A request
+  never picks a policy, and only text crosses between policies: each agent renders, samples and parses with its own
+  policy's renderer and tokenizer.
 - **What trains.** `main`, and each policy of `policies:` that does not say `trainable: false` ([Train several policies
   in lockstep](#train-several-policies-in-lockstep-experimental)). A frozen policy's agents make no rows: their rewards
   still reach the credit (an estimator that reads agents sees them, with their policy), and each row is stamped with
@@ -1172,6 +1190,13 @@ policy on its own clock](#step-each-policy-on-its-own-clock-experimental)):
   save, fails the step, as it does for one policy, with a note that names the policy and its service (`policy worker,
   on http://<host>:<port>: optim_step failed`), in the step's own updates, a step hook's and a trainer's own
   (`run.learner`) alike; supervision restarts the start, which resumes every policy from the last checkpoint.
+- **Two adapters on one service.** A trained policy without `tinker_base_url` trains on the run's service, beside
+  `main`, in a Tinker session of its own, and two trained policies of one `model_name` on one service are two LoRA
+  adapters of it. The run is only as sound as the service keeps them apart: each with its own Adam state and steps,
+  samplers that serve its own weights, a model that outlives the other's session, and a save that reopens with its
+  optimizer while the other trains (RFC 0021's U1 to U4). Check a service with
+  [`platoon.testing.check_shared_service`](test-extensions.md#check-a-shared-tinker-service) before you train two
+  adapters on it, and give each policy a service of its own (`tinker_base_url`) where it fails.
 
 **Checkpoints.** Each checkpoint saves every trained policy. The policies other than `main` save first, at the same
 time, each on its own service into `<run>/policies/<id>/checkpoints.jsonl`; then `main` saves into the run's
@@ -1645,7 +1670,8 @@ renders prompts, runs rollouts, builds training data and calls the service.
   starts no rollout after it.
 - **What platoon asks for:** a LoRA training client of `train.model_name` with rank `train.lora_rank` (or one
   restored from a checkpoint, below), `forward_backward` with `train.loss_fn`, `optim_step` with the Adam settings,
-  and sampling clients for the current weights.
+  and sampling clients for the current weights. Two trained policies of one base model on one service also need it to
+  keep their adapters apart, which [`check_shared_service`](test-extensions.md#check-a-shared-tinker-service) checks.
 - **SDK version:** the `tinker` extra pins the Tinker SDK; [RFC 0006](../rfcs/0006-backend-profiles-and-sdk-upgrade.md)
   proposes backend profiles and the SDK upgrade.
 

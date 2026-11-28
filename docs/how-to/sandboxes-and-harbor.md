@@ -55,8 +55,9 @@ real sandboxes leave that variable unset.
 
 A `provider_options` block written for a Singularity site also serves an enroot site: the enroot provider takes
 every singularity name with the same meaning (`gpu: nv` becomes `gpus: all`; `allow_network_none: false` turns off
-`network: none`, which enroot otherwise always offers; `bind_resolv_conf` works on both; `stop_grace_s` is ignored,
-as enroot sandboxes stop at once, and so is `rootfs_layout`, [below](#the-singularity-providers-root-filesystem))
+`network: none`, which enroot otherwise always offers; `bind_resolv_conf` works on both; `rootfs_layout` and
+`rootfs_templates` work on both with hpc-sandbox 0.7, [below](#the-singularity-providers-root-filesystem);
+`stop_grace_s` is ignored, as enroot sandboxes stop at once)
 and refuses what enroot cannot do (`gpu: rocm`, `cgroup_limits: true`, `fakeroot: true`). Two
 options are exceptions: `binary` and `extra_start_args` are each runtime's own executable and container start
 flags, passed through untranslated, so set them per site and leave them out of a block both providers read. The
@@ -70,9 +71,9 @@ commands in a sandbox need a proxy, set its variables in the Harbor service's `e
 ### The singularity provider's root filesystem
 
 `rootfs_layout` picks how each sandbox gets its root filesystem, and `HPC_SANDBOX_ROOTFS_LAYOUT` in the job's
-environment sets it for every provider that does not. hpc-sandbox has the layouts from 0.3 on, and the `hpc` extra
-installs 0.5.1 ([The hpc extra](../getting-started/install.md#the-hpc-extra)); with an older one, every sandbox gets a
-copy, and a run that sets `rootfs_layout`, even to `copy`, is refused when its tasks are listed. The layouts:
+environment sets it for every provider that does not. hpc-sandbox has the layouts for Singularity from 0.3 on, and for
+Singularity pods and enroot (both standalone sandboxes and pod services) from 0.7 on; the `hpc` extra installs 0.7.0
+([The hpc extra](../getting-started/install.md#the-hpc-extra)). The layouts:
 
 | `rootfs_layout` | A sandbox's root filesystem | Start, alone / 64 at once on one node | Needs |
 |---|---|---|---|
@@ -89,13 +90,13 @@ included. File operations go through FUSE, so metadata-heavy work is slower (`fi
 instead of 26 ms; 2000 small writes 195 ms instead of 25 ms), while Python imports and large reads are not. A copy
 fork (`agents.fork: copy`) snapshots only what the sandbox wrote and restores it over the same extraction: 0.8 s,
 2.5 s with 64 at once, instead of 2 s and 59 s. A separate verifier's sandbox is a fresh start like any other, a new
-empty layer over the image. GPUs, cgroup limits and `fakeroot` need the copy layout, and the fuse-overlay layout
-needs the node's extraction of the image (hpc-sandbox's `rootfs_templates`, on by default for it): an explicit
-`rootfs_layout: fuse-overlay` with `gpu`, `cgroup_limits`, `fakeroot` (or `--fakeroot` in `extra_start_args`) or
-`rootfs_templates: false` is refused, and the job-wide default leaves such a provider on copies. The enroot provider
-ignores `rootfs_layout`.
+empty layer over the image. On Singularity, GPUs, cgroup limits and `fakeroot` need the copy layout; on both
+Singularity and enroot, the fuse-overlay layout needs the node's extraction of the image (hpc-sandbox's
+`rootfs_templates`, on by default for it), so an explicit `rootfs_layout: fuse-overlay` with `rootfs_templates: false`
+(or on Singularity with `gpu`, `cgroup_limits` or `fakeroot` / `--fakeroot` in `extra_start_args`) is refused, while
+the job-wide default leaves such a provider on copies. Enroot allows GPUs with `fuse-overlay`.
 
-The copy layout and the enroot provider extract a root filesystem at each sandbox's start, so many starts at once on
+The copy layout extracts a root filesystem at each sandbox's start, so many starts at once on
 a node, as at a run's start, contend for its filesystem. `train.max_starting_rollouts` bounds how many rollouts start
 up at once, their sandboxes and harnesses included ([Rollout
 start-ups](train-and-eval.md#rollout-start-ups-experimental)); a separate verifier's sandbox and a copy fork start
@@ -1986,10 +1987,13 @@ The gateway also limits the agents a rollout may mint over its HTTP agent API (`
 since code the policy runs in the sandbox can read the agent's key; `PLATOON_MAX_MINTED_AGENTS` sets another
 limit. A minted agent shares its parent's step budget: the policy calls of the root and of every agent minted under
 it count against one budget. For the same reason the gateway answers a harness in the task sandbox with a permission
-error (HTTP 403), and samples nothing, for a call it marks `judge` (`X-Platoon-Call-Kind`), which never trains, and,
-under a gateway step budget (`[budget] enforce = "gateway"`), for a call it marks `aux`, which that budget does not
-count. Without a gateway step budget, as for `openhands`, its `aux` calls are sampled, recorded and trained as its
-policy calls are, and the gateway counts neither. Harnesses on the rollout host keep their `aux` and `judge` calls.
+error (HTTP 403), and samples nothing, for a call it marks `judge` (`X-Platoon-Call-Kind`), which never trains; for a
+`judge` agent it asks to mint (`POST /v1/platoon/agents {"role": "judge"}`), which would sample the judge's policy
+(a frozen judge, where `agents.roles` binds one) in calls that never train either, and mints nothing; and, under a
+gateway step budget (`[budget] enforce = "gateway"`), for a call it marks `aux`, which that budget does not count.
+Without a gateway step budget, as for `openhands`, its `aux` calls are sampled, recorded and trained as its policy
+calls are, and the gateway counts neither. Harnesses on the rollout host keep their `aux` and `judge` calls and their
+`judge` agents, and a program still opens its own judge (`EpisodeContext.judge_endpoint`).
 
 ### 4. Check a dataset first
 
