@@ -4,6 +4,16 @@ What each release of platoon changes. Platoon's version is below 1.0: a minor re
 API, the config format or the command line, and a patch release (0.2.1) only fixes bugs. To stay on one minor
 release, require a range such as `platoon[tinker,ors]>=0.6,<0.7`.
 
+## 0.6.1 (unreleased)
+
+### New features
+
+- **The enroot provider supports `rootfs_layout: fuse-overlay` and `rootfs_templates` (hpc-sandbox 0.7).**
+  `enroot_options()` now passes `rootfs_layout` through, and `EnrootProvider.rootfs_layout_refusal()` validates the
+  layout, `rootfs_templates` conflict, and `fuse-overlayfs`/`fusermount3` tools when listing Harbor tasks, matching
+  `SingularityProvider`. The `hpc` extra now requires `hpc-sandbox>=0.7.0,<0.8` ([Sandboxes and
+  Harbor](docs/how-to/sandboxes-and-harbor.md#the-singularity-providers-root-filesystem)).
+
 ## 0.6.0 (2026-11-13)
 
 ### New features
