@@ -4,6 +4,39 @@ What each release of platoon changes. Platoon's version is below 1.0: a minor re
 API, the config format or the command line, and a patch release (0.2.1) only fixes bugs. To stay on one minor
 release, require a range such as `platoon[tinker,ors]>=0.6,<0.7`.
 
+## 0.7.0 (unreleased)
+
+### New features
+
+- **A check of a Tinker service that two LoRA adapters share (experimental).**
+  `platoon.testing.check_shared_service(url, base_model=...)` opens two LoRA adapters of one base model on a live
+  service, each in a Tinker session of its own as a run opens each policy's, and checks what two trained policies on
+  one service ask of it, RFC 0021's U1 to U4: each adapter steps with its own optimizer and learning rate, keeps its
+  gradients when both step together, and leaves the other's weights as they were, also when both steps are in flight
+  (`U1`); the samplers of their sampler saves under one name and the samplers they publish serve each adapter's own
+  weights (`U2`); one session's end, as the Tinker SDK ends a session after a fatal error, ends it and leaves the other
+  sessions' models, which still read, step and save, and their samplers (`U3`); and an adapter saved with its
+  optimizer while the other trains reopens in a session of its own with its weights and its optimizer's state, which a
+  step with no gradient shows by its momentum (`U4`). It raises one `AssertionError` that names every check the
+  service fails, with what it saw, and lists as not run the checks after one that raised an error, since the SDK ends
+  the session of a call that fails. It ends every session it opened, and needs the SDK's telemetry, which sends the
+  session-end event ([Check a shared Tinker service](docs/how-to/test-extensions.md#check-a-shared-tinker-service)).
+  The training how-to, in
+  [Train several policies in lockstep](docs/how-to/train-and-eval.md#train-several-policies-in-lockstep-experimental),
+  and the two-agent lockstep example ask for it before two adapters train on one service.
+
+### Fixes
+
+- **A harness in a task sandbox can no longer mint a `judge` agent.** The gateway refuses the `judge` calls of such a
+  harness, since code the policy runs in the sandbox can read its agent key, but `POST /v1/platoon/agents {"role":
+  "judge"}` minted it a judge agent. That agent's ordinary policy calls sampled the judge's policy (a frozen judge,
+  where `agents.roles` binds one) in a subtree that never trains, and an evaluation counted them as judge calls. The
+  gateway now answers that request with a permission error (HTTP 403) and mints nothing, also for the agents minted
+  under such a harness, whatever `inference.judges` says: with judges off, this refusal is no longer counted as a
+  refused judge and no longer stops an evaluation with exit 78, as for the harness's `judge` calls. A harness on the
+  rollout host still mints judge agents, and a program's judge (`EpisodeContext.judge_endpoint`) is unaffected: a
+  harness that needs a judge runs on the rollout host, or its program opens the judge.
+
 ## 0.6.1 (2026-11-28)
 
 ### New features
@@ -144,27 +177,6 @@ pip install -U 'platoon[tinker,ors,platoon-harness]>=0.6,<0.7'
   components of 0.5.0, also when it is installed without its extra. An upgrade of platoon alone leaves 0.4.0
   installed, which pip does not flag and platoon 0.6 refuses: upgrade the two together, as above
   ([The TextCraft extension](docs/getting-started/install.md#the-textcraft-extension)).
-
-## Unreleased
-
-### New features
-
-- **A check of a Tinker service that two LoRA adapters share (experimental).**
-  `platoon.testing.check_shared_service(url, base_model=...)` opens two LoRA adapters of one base model on a live
-  service, each in a Tinker session of its own as a run opens each policy's, and checks what two trained policies on
-  one service ask of it, RFC 0021's U1 to U4: each adapter steps with its own optimizer and learning rate, keeps its
-  gradients when both step together, and leaves the other's weights as they were, also when both steps are in flight
-  (`U1`); the samplers of their sampler saves under one name and the samplers they publish serve each adapter's own
-  weights (`U2`); one session's end, as the Tinker SDK ends a session after a fatal error, ends it and leaves the other
-  sessions' models, which still read, step and save, and their samplers (`U3`); and an adapter saved with its
-  optimizer while the other trains reopens in a session of its own with its weights and its optimizer's state, which a
-  step with no gradient shows by its momentum (`U4`). It raises one `AssertionError` that names every check the
-  service fails, with what it saw, and lists as not run the checks after one that raised an error, since the SDK ends
-  the session of a call that fails. It ends every session it opened, and needs the SDK's telemetry, which sends the
-  session-end event ([Check a shared Tinker service](docs/how-to/test-extensions.md#check-a-shared-tinker-service)).
-  The training how-to, in
-  [Train several policies in lockstep](docs/how-to/train-and-eval.md#train-several-policies-in-lockstep-experimental),
-  and the two-agent lockstep example ask for it before two adapters train on one service.
 
 ## 0.5.0 (2026-10-29)
 
