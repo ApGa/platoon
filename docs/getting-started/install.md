@@ -31,10 +31,11 @@ Pick the extras by what you run ([Extras](#extras) says what each installs):
 | The examples, number search and other ORS environments | `platoon[tinker,ors]` |
 | Harbor datasets, with Docker | `platoon[tinker]` |
 | Harbor datasets on a cluster, with Singularity/Apptainer or enroot | `platoon[tinker,hpc]` |
+| A team of agents that platoon-harness runs | `platoon[tinker,platoon-harness]`, and the `ors` extra for ORS environments |
 
 Platoon's version is below 1.0, so a minor release (0.3.0) may change the Python API, the config format or the
 command line, while a patch release (0.2.1) only fixes bugs. To stay on one minor release, require a range such as
-`platoon[tinker,ors]>=0.5,<0.6`. [CHANGELOG.md](../../CHANGELOG.md) has the release notes.
+`platoon[tinker,ors]>=0.6,<0.7`. [CHANGELOG.md](../../CHANGELOG.md) has the release notes.
 
 Number search, the environment of [Your first run](first-run.md), ships in the package, and the TextCraft
 environments are a package of their own ([The TextCraft extension](#the-textcraft-extension)). The examples, the
@@ -47,7 +48,8 @@ tutorials' files and the recipes are in the repository: to follow the tutorials,
 |---|---|---|
 | `tinker` | The Tinker SDK (`tinker==0.16.1`) and `tinker-cookbook` 0.3. | `platoon train`, `platoon eval` and `platoon rollout`: anything that samples or trains a model. |
 | `ors` | The OpenReward SDK (`openreward>=0.1.125`). | Environments written as OpenReward (ORS) classes: `python://` and `ors+http://` services, including number search, the TextCraft extension and `pt.gym.as_environment`. |
-| `hpc` | `hpc-sandbox` 0.5, from 0.5.1 ([below](#the-hpc-extra)). | The `singularity` and `enroot` task sandboxes, for Harbor tasks on clusters without Docker. |
+| `hpc` | `hpc-sandbox` 0.7, from 0.7.0 ([below](#the-hpc-extra)). | The `singularity` and `enroot` task sandboxes, for Harbor tasks on clusters without Docker. |
+| `platoon-harness` | [platoon-harness](https://github.com/ApGa/platoon-harness)'s SDK 0.1 (`platoon-harness>=0.1,<0.2`), which needs pydantic alone. | The `platoon-harness` harness and program, which run and train a team of agents through platoon-harness ([Train a team of agents](../how-to/teams.md)). Without it, both stay listed, and naming them fails with the install command. |
 
 Install `tinker` and `ors` for everything in these guides: the trainer and the model gateway import the Tinker
 SDK, and the example environments are ORS classes. A project that trains only on Harbor datasets needs no `ors`, and
@@ -55,7 +57,7 @@ SDK, and the example environments are ORS classes. A project that trains only on
 
 ### The hpc extra
 
-The `hpc` extra installs [hpc-sandbox](https://pypi.org/project/hpc-sandbox/) 0.5 from PyPI, 0.5.1 or a later patch
+The `hpc` extra installs [hpc-sandbox](https://pypi.org/project/hpc-sandbox/) 0.7 from PyPI, 0.7.0 or a later patch
 release, which runs the `singularity` and `enroot` sandboxes as rootless containers (the runtimes are
 [system tools](#optional-system-tools)), and multi-container Harbor tasks as pods:
 
@@ -75,17 +77,17 @@ override-dependencies = ["hpc-sandbox @ git+https://github.com/ApGa/hpc-sandbox.
 ```
 
 With pip, name the commit next to the extra (`'hpc-sandbox @ git+https://github.com/ApGa/hpc-sandbox.git@<commit>'`);
-pip takes it only when its version is one the extra accepts (0.5.1 or a later 0.5).
+pip takes it only when its version is one the extra accepts (0.7.0 or a later 0.7).
 
 ## Depend on platoon from a project
 
 A project that runs platoon, such as a repository of configs that train on a Harbor dataset, needs no Python package
 of its own: it names platoon as a dependency, with the extras its runs need and the releases it was tested with. In a
-uv project, `uv add 'platoon[tinker,hpc]>=0.5,<0.6'` writes the line:
+uv project, `uv add 'platoon[tinker,hpc]>=0.6,<0.7'` writes the line:
 
 ```toml
 [project]
-dependencies = ["platoon[tinker,hpc]>=0.5,<0.6"]
+dependencies = ["platoon[tinker,hpc]>=0.6,<0.7"]
 ```
 
 When only some of the project's users train, put platoon in a dependency group instead (`uv add --group train ...`),
@@ -93,7 +95,7 @@ so that the others install neither it nor the Tinker SDK and torch that its `tin
 
 ```toml
 [dependency-groups]
-train = ["platoon[tinker,hpc]>=0.5,<0.6"]
+train = ["platoon[tinker,hpc]>=0.6,<0.7"]
 ```
 
 `uv sync --group train` installs the group, and a plain `uv sync` uninstalls it again. Run jobs with the
@@ -145,7 +147,7 @@ platoon:
 pip install 'platoon-textcraft[platoon]'
 ```
 
-Its `platoon` extra requires `platoon[ors]` within one minor release (`>=0.5,<0.6`). In a checkout, install it from
+Its `platoon` extra requires `platoon[ors]` within one minor release (`>=0.6,<0.7`). In a checkout, install it from
 the workspace instead:
 
 ```bash
@@ -203,13 +205,14 @@ harnesses, with the version of platoon that provides them:
 
 ```text
 harness                 kind      distribution   source
-mini-swe-agent@2.4.6    spec      platoon 0.5.0  platoon/harness/builtin/specs/mini-swe-agent.toml
-openhands@1.54.0.post1  spec      platoon 0.5.0  platoon/harness/builtin/specs/openhands.toml
-platoon-bash@1          spec      platoon 0.5.0  platoon/harness/builtin/specs/platoon-bash.toml
-platoon-codeact@1       function  platoon 0.5.0  platoon.harness.builtin.codeact.harness:codeact
-platoon-noop@1          function  platoon 0.5.0  platoon.harness.builtin.oracle:noop
-platoon-oracle@1        function  platoon 0.5.0  platoon.harness.builtin.oracle:oracle
-platoon-react@1         function  platoon 0.5.0  platoon.harness.builtin.react:react
+mini-swe-agent@2.4.6    spec      platoon 0.6.0  platoon/harness/builtin/specs/mini-swe-agent.toml
+openhands@1.54.0.post1  spec      platoon 0.6.0  platoon/harness/builtin/specs/openhands.toml
+platoon-bash@1          spec      platoon 0.6.0  platoon/harness/builtin/specs/platoon-bash.toml
+platoon-codeact@1       function  platoon 0.6.0  platoon.harness.builtin.codeact.harness:codeact
+platoon-harness@1       function  platoon 0.6.0  platoon.harness.builtin.platoon_harness:team_harness
+platoon-noop@1          function  platoon 0.6.0  platoon.harness.builtin.oracle:noop
+platoon-oracle@1        function  platoon 0.6.0  platoon.harness.builtin.oracle:oracle
+platoon-react@1         function  platoon 0.6.0  platoon.harness.builtin.react:react
 ```
 
 ## Install for development
@@ -217,7 +220,7 @@ platoon-react@1         function  platoon 0.5.0  platoon.harness.builtin.react:r
 To change platoon itself, install the development tools as well:
 
 ```bash
-uv sync --dev --extra tinker --extra ors
+uv sync --dev --extra tinker --extra ors --extra platoon-harness
 uv run pre-commit install                   # lint each commit and check its message
 uv run pytest tests
 uvx pre-commit run --all-files              # ruff and ruff format, as CI runs them
