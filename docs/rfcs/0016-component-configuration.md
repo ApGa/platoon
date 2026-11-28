@@ -367,10 +367,16 @@ async def episode(ep: pt.EpisodeContext[EpisodeOptions]) -> pt.Outcome: ...
   component to find out when the run starts. The research extension's check that an env-server pool is set, for
   example, belongs in the ORS service, which would then refuse to fall back to `localhost`.
 
-**Built first for episode programs** (amended). `@pt.program(name, check=fn)` takes the check of this section before a
-program can declare options: `options` is then the empty mapping, which this RFC gives a component that declares none,
-so the check's signature stays the one above, and `program_options` comes with M2. A check that raises anything but
-`ValueError` refuses too, since one that cannot decide must not let a config through.
+**Built first for episode programs** (amended). `@pt.program(name, check=fn)` took the check of this section before a
+program could declare options: `options` is then the empty mapping, which this RFC gives a component that declares none,
+so the check's signature stays the one above. A check that raises anything but `ValueError` refuses too, since one that
+cannot decide must not let a config through.
+
+[RFC 0022](0022-programs-that-run-rollouts.md) builds the program row of section 1's table ahead of the rest of M2, as
+its milestone M4: `@pt.program(name, options=, check=)`, `program_options` and `eval_overrides.program_options`,
+`ep.options` and `pt.CheckContext`, stable. For an entry that runs other entries' rollouts (`child_entries`, its M9),
+the program's `pt.CheckContext` will also hold, read-only, those entries, the role bindings and the `train:` settings
+that the entry's rows depend on; every other check keeps this section's boundary.
 
 ### 4. Options of named environments
 
