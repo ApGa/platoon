@@ -955,11 +955,11 @@ wheels = [
 
 [[package]]
 name = "hpc-sandbox"
-version = "0.5.1"
+version = "0.7.0"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/59/2b/4f74a559723b019563c48eb731ee82520d4045e8e9ca6cf745f8ad4e0466/hpc_sandbox-0.5.1.tar.gz", hash = "sha256:67e6cd4acbf4763560633d5280778f4431dd8697515709d387d2abbfc508e842", size = 146372, upload-time = "2026-10-26T14:50:36.294Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/db/be/de2f2089d28c07ea8f4dfe02716050fb1453c27e39b13894332762c08312/hpc_sandbox-0.7.0.tar.gz", hash = "sha256:0c7b45f4d1a0d8e306a7b7c8f4f8e63063082f2aa4157790b28b20c231b0033e", size = 183901, upload-time = "2026-11-28T08:58:45.628Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/d4/75/878e94ef490015f74c25bd02f25377f7d980509e00f09f996271f2e6e190/hpc_sandbox-0.5.1-py3-none-any.whl", hash = "sha256:9be3c59326a4930f59c4fdf98015ce92cbc4b43d0a2bdea87bb8fce1347bb4c6", size = 146485, upload-time = "2026-10-26T14:50:34.774Z" },
+    { url = "https://files.pythonhosted.org/packages/7e/b5/7b2933839400a186b09f05a14adcdeba3ea88005a34526ff6f9d85f5677f/hpc_sandbox-0.7.0-py3-none-any.whl", hash = "sha256:15b97ca190148a7c485974b031f7df80c0f85f0adfcf3cdd55ee4c02f8c0b7e2", size = 182776, upload-time = "2026-11-28T08:58:44.136Z" },
 ]
 
 [[package]]
@@ -2205,7 +2205,7 @@ wheels = [
 
 [[package]]
 name = "platoon"
-version = "0.5.0"
+version = "0.6.1"
 source = { editable = "." }
 dependencies = [
     { name = "aiohttp" },
@@ -2231,6 +2231,9 @@ hpc = [
 ors = [
     { name = "openreward" },
     { name = "structlog" },
+]
+platoon-harness = [
+    { name = "platoon-harness" },
 ]
 tinker = [
     { name = "tinker" },
@@ -2260,12 +2263,13 @@ requires-dist = [
     { name = "datasets", specifier = ">=2.21" },
     { name = "datasets", marker = "python_full_version >= '3.14'", specifier = ">=4.4" },
     { name = "dill", marker = "python_full_version >= '3.14'", specifier = ">=0.4" },
-    { name = "hpc-sandbox", marker = "extra == 'hpc'", specifier = ">=0.5.1,<0.6" },
+    { name = "hpc-sandbox", marker = "extra == 'hpc'", specifier = ">=0.7.0,<0.8" },
     { name = "huggingface-hub", specifier = ">=0.25" },
     { name = "ipython", specifier = ">=9.4.0" },
     { name = "jinja2", specifier = ">=3.1" },
     { name = "openreward", marker = "extra == 'ors'", specifier = ">=0.1.125" },
     { name = "packaging", specifier = ">=24" },
+    { name = "platoon-harness", marker = "extra == 'platoon-harness'", specifier = ">=0.1,<0.2" },
     { name = "pydantic", specifier = ">=2" },
     { name = "pyyaml" },
     { name = "rich", specifier = ">=13.9.4" },
@@ -2279,7 +2283,7 @@ requires-dist = [
     { name = "transformers", marker = "extra == 'tinker'" },
     { name = "wandb", specifier = ">=0.19.0" },
 ]
-provides-extras = ["hpc", "ors", "tinker"]
+provides-extras = ["hpc", "platoon-harness", "ors", "tinker"]
 
 [package.metadata.requires-dev]
 dev = [
@@ -2295,8 +2299,20 @@ dev = [
 ]
 
 [[package]]
+name = "platoon-harness"
+version = "0.1.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "pydantic" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/b7/32/cba7a88406ae139aec47240bd6c090e655afb9d267dd88e39c293af76d51/platoon_harness-0.1.0.tar.gz", hash = "sha256:90ff29b23ea9715fda7186fe953b81ed74ea060f903a870b6a9f5b35204e0cf1", size = 613928, upload-time = "2026-11-12T15:03:56.553Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/c3/8c/6dd21af6df5453be1aa054f9fe477c2ed1c5e504b04bb55b40db62e5f676/platoon_harness-0.1.0-py3-none-any.whl", hash = "sha256:aeda4b4a88025c197a2dbb65b8f1a0686801b75a48defd2e21037df4a61b61fa", size = 711824, upload-time = "2026-11-12T15:03:54.886Z" },
+]
+
+[[package]]
 name = "platoon-textcraft"
-version = "0.4.0"
+version = "0.5.0"
 source = { editable = "extensions/textcraft" }
 dependencies = [
     { name = "openreward" },

@@ -49,7 +49,6 @@ settings through ``self.config``.
 import asyncio
 import logging
 import os
-import warnings
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from dataclasses import replace
@@ -60,7 +59,8 @@ import tinker
 import torch
 from tinker import TensorData
 
-from platoon.deprecations import PlatoonDeprecationWarning
+from platoon.deprecations import removed_hint
+from platoon.options import Phase
 from platoon.task import Task
 from platoon.train.components import ENVIRONMENT_COLUMN, row_entry
 from platoon.train.config_defs import RolloutConfig, WorkflowConfig
@@ -72,7 +72,7 @@ from platoon.train.credit.group import (
     group_baselines,
     group_verdict,
 )
-from platoon.train.credit.runtime import Credit, assign_credit
+from platoon.train.credit.runtime import Credit, assign_credit, refuse_unread_spans
 from platoon.train.labels import task_label
 from platoon.train.policy.spec import AgentBindings
 from platoon.train.startup import WorkerPreload
@@ -85,7 +85,7 @@ from platoon.train.workers.supervisor import RolloutWorkerSupervisor
 from platoon.train.workers.workload import add_datum_funnel, workload_from_raw_rollout
 from platoon.train.workflow import crediting, members, requests, telemetry
 from platoon.train.workflow import output as group_output
-from platoon.train.workflow.context import _group_config, _group_entry, _group_stats
+from platoon.train.workflow.context import _group_config, _group_entry, _group_stats, current_entry
 from platoon.train.workflow.output import GroupOutput, MemberOutcome, PolicyGroupOutput, _member, _trained_keys
 from platoon.train.workflow.protocol import StaleFilterSetting, WorkflowSetup, _built_by_keywords
 from platoon.train.workflow.settings import GroupSettings
@@ -104,12 +104,12 @@ logger = logging.getLogger(__name__)
 _LEASE_METHODS = ("arun_episode", "_run_group_rollouts", "_run_group_member")
 _CREDIT_METHODS = ("compute_baselines", "assign_advantages")
 # The startup gate's methods under their names before platoon 0.5.0, which the workflow no longer calls: a subclass that
-# overrides one is warned of, until platoon 0.6.0 (``__init_subclass__``).
-_RENAMED_METHODS = {"_admit_group": "_enter_startup_gate", "_admission_semaphore": "_startup_semaphore"}
+# defines one is refused (``__init_subclass__``).
+_REMOVED_METHODS = {"_admit_group": "_enter_startup_gate", "_admission_semaphore": "_startup_semaphore"}
 
 
-# The workload helpers of ``workers.workload`` (which the rollout worker calls too) under the names that
-# ``platoon.train.tinker.workflows.group_rollout_workflow`` and tests import from this module.
+# The workload helpers of ``workers.workload`` (which the rollout worker calls too) under the names that tests import
+# from this module.
 # ``as_member_outcomes`` calls ``_add_datum_funnel`` by this name, so that a patch of it reaches the call.
 _workload_from_raw_rollout = workload_from_raw_rollout
 _add_datum_funnel = add_datum_funnel
@@ -201,6 +201,11 @@ class GroupRolloutWorkflow:
     # The run's policies as its estimators read them, by id, which ``platoon train`` sets with ``entry_credit``: the
     # credit group's policies and versions.  Empty without: the group's policy is then main, from ``model_info``.
     policy_views: Mapping[str, PolicyView] = MappingProxyType({})
+    # The phase whose groups it runs, ``train`` or ``eval`` (``WorkflowSetup.phase``, which ``from_setup`` keeps): an
+    # evaluation's groups train nothing, so none is refused for the spans its agents name or, in a run that trains
+    # several policies, for having no estimator (``_assign_credit``).  A train script sets ``eval`` on its evaluation's
+    # workflow, as ``platoon train`` does.
+    phase: Phase = "train"
     # In a run whose agents sample several policies, which ``platoon train`` sets after construction: the model info
     # of each sampled policy but the agents' default (``agents.default``), whose is ``model_info``, by id; which agent
     # samples which policy; and the policies the run trains, whose agents alone make datums.  Empty and None in a run
@@ -240,18 +245,13 @@ class GroupRolloutWorkflow:
         """The ``runs_rollouts_on_lease`` and ``applies_credit`` flags of a subclass whose own body does not set them:
         each that of the class that sets it nearest in its method resolution order, unless one of its methods
         (:data:`_LEASE_METHODS`, :data:`_CREDIT_METHODS`) comes from a class other than this one that the declaring
-        class does not derive from (the subclass itself, a mixin, another branch of a diamond): False.  And a warning
-        for each method the subclass defines under a name the workflow no longer calls (:data:`_RENAMED_METHODS`)."""
+        class does not derive from (the subclass itself, a mixin, another branch of a diamond): False.  A subclass that
+        defines a method under a name the workflow no longer calls (:data:`_REMOVED_METHODS`) is a ``TypeError``."""
 
         super().__init_subclass__(**kwargs)
-        for old, new in _RENAMED_METHODS.items():
+        for old, new in _REMOVED_METHODS.items():
             if old in cls.__dict__:
-                warnings.warn(
-                    f"{cls.__qualname__}.{old} is never called: platoon 0.5.0 renamed GroupRolloutWorkflow.{old} to "
-                    f"{new}, so override {new} instead (platoon 0.6.0 removes this warning)",
-                    PlatoonDeprecationWarning,
-                    stacklevel=2,
-                )
+                raise TypeError(f"{cls.__qualname__}.{old}: {removed_hint('0.6.0', f'GroupRolloutWorkflow.{new}')}")
         for flag, methods in (("runs_rollouts_on_lease", _LEASE_METHODS), ("applies_credit", _CREDIT_METHODS)):
             if flag not in cls.__dict__ and _overrides(cls, flag, methods):
                 setattr(cls, flag, False)
@@ -326,9 +326,12 @@ class GroupRolloutWorkflow:
     @classmethod
     def from_setup(cls, setup: WorkflowSetup) -> Self:
         """The workflow of one phase of a run, as ``platoon train`` builds it: with the keyword arguments the setup
-        stands for, and the environment entries' own settings (``entry_configs``) when they set any."""
+        stands for, the environment entries' own settings (``entry_configs``) when they set any, and the setup's
+        ``phase``."""
 
-        return _built_by_keywords(cls, setup)
+        workflow = _built_by_keywords(cls, setup)
+        workflow.phase = setup.phase
+        return workflow
 
     @property
     def config(self) -> WorkflowConfig:
@@ -589,15 +592,21 @@ class GroupRolloutWorkflow:
         ``data``: by its entry's estimator when the entry sets one (``_entry_estimator``, awaited over the group it
         sees, ``_credit_group``, by :func:`~platoon.train.credit.runtime.assign_credit`), whose credit it returns;
         else each member's datums centered on its baseline (:meth:`assign_advantages`), at once, as the workflow
-        always credited them, and None."""
+        always credited them, and None.  Either way, a group of the training workflow (``phase``) whose agents name
+        spans that its credit does not read stops the run first
+        (:func:`~platoon.train.credit.runtime.refuse_unread_spans`), and one without an estimator fails in a run that
+        trains several policies, since only an estimator tells each row's policy; an evaluation's group trains nothing,
+        and is not refused."""
 
         estimator = self._entry_estimator() if self.entry_credit else None
+        if self.phase == "train":
+            refuse_unread_spans(estimator, current_entry(), data.get("task_id"), valid_results)
         if estimator is None:
-            if len(self.trained_policies) > 1:
+            if self.phase == "train" and len(self.trained_policies) > 1:
                 raise RuntimeError(
-                    "a run that trains several policies credits every group with an estimator, which tells each row's "
-                    f"policy, and the group of task {data['task_id']} has none: its workflow credits with hooks of its "
-                    "own (applies_credit is False), or its entry has no settings of its own"
+                    "a run that trains several policies credits every training group with an estimator, which tells "
+                    f"each row's policy, and the group of task {data['task_id']} has none: its workflow credits with "
+                    "hooks of its own (applies_credit is False), or its entry has no settings of its own"
                 )
             self.assign_advantages(valid_results)
             return None
