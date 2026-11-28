@@ -73,8 +73,7 @@ commands in a sandbox need a proxy, set its variables in the Harbor service's `e
 `rootfs_layout` picks how each sandbox gets its root filesystem, and `HPC_SANDBOX_ROOTFS_LAYOUT` in the job's
 environment sets it for every provider that does not. hpc-sandbox has the layouts for Singularity from 0.3 on, and for
 Singularity pods and enroot (both standalone sandboxes and pod services) from 0.7 on; the `hpc` extra installs 0.7.0
-([The hpc extra](../getting-started/install.md#the-hpc-extra)). With an older hpc-sandbox, Singularity without layouts
-refuses `rootfs_layout`, and enroot ignores it. The layouts:
+([The hpc extra](../getting-started/install.md#the-hpc-extra)). The layouts:
 
 | `rootfs_layout` | A sandbox's root filesystem | Start, alone / 64 at once on one node | Needs |
 |---|---|---|---|

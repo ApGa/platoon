@@ -402,25 +402,13 @@ def test_the_published_enroot_provider_refuses_what_enroot_cannot_honor(tmp_path
         get_provider("enroot", scratch_root=str(tmp_path), **options)
 
 
-def test_the_published_enroot_provider_honors_the_fuse_overlay_layout(tmp_path: Path, monkeypatch):
-    """With hpc-sandbox 0.7 on, EnrootProvider supports rootfs_layout="fuse-overlay" and platoon passes it through;
-    on an older hpc-sandbox whose EnrootProvider lacks overlay snapshots, enroot_options still drops rootfs_layout so
-    a provider_options block shared with a Singularity site builds."""
+def test_the_published_enroot_provider_honors_the_fuse_overlay_layout(tmp_path: Path):
+    """With hpc-sandbox 0.7 on, EnrootProvider supports rootfs_layout="fuse-overlay" and platoon passes it through."""
 
-    hpc_sandbox = _published_hpc_sandbox()
+    _published_hpc_sandbox()
     provider = get_provider("enroot", scratch_root=str(tmp_path), rootfs_layout="fuse-overlay")
     assert provider.options["rootfs_layout"] == "fuse-overlay"
     assert provider.inner.rootfs_layout == "fuse-overlay"
-
-    legacy = types.ModuleType("hpc_sandbox")
-
-    class LegacyEnroot:
-        snapshot_formats = ("hpc-sandbox/rootfs-v1",)
-
-    legacy.EnrootProvider = LegacyEnroot
-    monkeypatch.setitem(sys.modules, "hpc_sandbox", legacy)
-    assert "rootfs_layout" not in enroot_options({"rootfs_layout": "fuse-overlay", "gpu": "nv"})
-    assert hasattr(hpc_sandbox, "EnrootProvider")
 
 
 # ------------------------------------------------------------------------------------------- hpc-sandbox 0.2's contract
