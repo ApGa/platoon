@@ -72,9 +72,10 @@ def test_a_built_provider_says_it_too(monkeypatch, options, refused):
     assert ("network_none" in provider.capabilities) is not refused
 
 
-def _hpc_sandbox_with(*, layouts: bool) -> types.ModuleType:
+def _hpc_sandbox_with(*, layouts: bool, enroot_overlay: bool = True) -> types.ModuleType:
     """An ``hpc_sandbox`` whose Singularity provider takes ``rootfs_layout`` (``layouts``), or, as 47b73aa's, only
-    named options of its own, so that building it with ``rootfs_layout`` raises ``TypeError``."""
+    named options of its own, so that building it with ``rootfs_layout`` raises ``TypeError``; and whose Enroot
+    provider advertises ``fuse-overlay`` snapshots when ``enroot_overlay`` is true."""
 
     module = types.ModuleType("hpc_sandbox")
     if layouts:
@@ -89,7 +90,16 @@ def _hpc_sandbox_with(*, layouts: bool) -> types.ModuleType:
             def __init__(self, *, allow_network_none=False, gpu=None, cgroup_limits=False, extra_start_args=()):
                 self.capabilities = frozenset({"snapshot", "isolation"})
 
+    class EnrootProvider:
+        snapshot_formats = (
+            ("hpc-sandbox/rootfs-v1", "hpc-sandbox/fuse-overlay-v1") if enroot_overlay else ("hpc-sandbox/rootfs-v1",)
+        )
+
+        def __init__(self, *, rootfs_layout=None, **options):
+            self.capabilities = frozenset({"snapshot", "isolation", "network_none"})
+
     module.SingularityProvider = SingularityProvider
+    module.EnrootProvider = EnrootProvider
     module.Mount = dataclasses.make_dataclass("Mount", ["source", "target", "read_only"])
     return module
 
@@ -149,10 +159,81 @@ def test_the_singularity_provider_says_from_its_options_whether_a_rootfs_layout_
         assert refusal in said
 
 
-def test_enroot_takes_no_rootfs_layout_and_ignores_one(monkeypatch, fuse_tools):
-    fuse_tools(False)
-    assert rootfs_layout_refusal("enroot", {"rootfs_layout": "fuse-overlay"}) is None
-    assert "rootfs_layout" not in enroot_options({"rootfs_layout": "fuse-overlay", "gpu": "nv"})
+@pytest.mark.parametrize(
+    ("enroot_overlay", "tools", "options", "job_default", "refusal"),
+    [
+        (True, True, {}, None, None),
+        (True, True, {"rootfs_layout": "copy"}, None, None),
+        (True, True, {"rootfs_layout": None}, None, None),
+        (True, True, {"rootfs_layout": "overlay"}, None, "must be one of copy, fuse-overlay, not 'overlay'"),
+        (True, True, {"rootfs_layout": "fuse-overlay"}, None, None),
+        (True, True, {"rootfs_layout": "fuse-overlay", "gpu": "nv"}, None, None),
+        (True, True, {}, "fuse-overlay", None),
+        (True, False, {"rootfs_layout": "fuse-overlay"}, None, "needs fuse-overlayfs and fusermount3 on PATH"),
+        (True, False, {}, "fuse-overlay", "needs fuse-overlayfs and fusermount3 on PATH"),
+        (True, True, {"rootfs_layout": "fuse-overlay", "rootfs_templates": False}, None, "leave rootfs_templates on"),
+        (True, False, {"rootfs_templates": False}, "fuse-overlay", None),
+        (False, False, {"rootfs_layout": "fuse-overlay"}, None, None),
+    ],
+)
+def test_the_enroot_provider_says_from_its_options_whether_a_rootfs_layout_can_run(
+    monkeypatch, fuse_tools, enroot_overlay, tools, options, job_default, refusal
+):
+    monkeypatch.setitem(sys.modules, "hpc_sandbox", _hpc_sandbox_with(layouts=True, enroot_overlay=enroot_overlay))
+    if job_default:
+        monkeypatch.setenv("HPC_SANDBOX_ROOTFS_LAYOUT", job_default)
+    else:
+        monkeypatch.delenv("HPC_SANDBOX_ROOTFS_LAYOUT", raising=False)
+    fuse_tools(tools)
+    said = rootfs_layout_refusal("enroot", options)
+    assert (said is None) is (refusal is None), said
+    if refusal is not None:
+        assert refusal in said
+    translated = enroot_options({"rootfs_layout": "fuse-overlay", "gpu": "nv"})
+    assert ("rootfs_layout" in translated) is enroot_overlay
+
+
+@pytest.mark.parametrize("tools", [True, False], ids=["fuse-tools", "no-fuse-tools"])
+@pytest.mark.parametrize("job_default", [None, "copy", "fuse-overlay", "overlay"])
+@pytest.mark.parametrize(
+    "options",
+    [
+        {},
+        {"rootfs_layout": "copy"},
+        {"rootfs_layout": "fuse-overlay"},
+        {"rootfs_layout": "fuse-overlay", "gpu": "nv"},
+        {"rootfs_layout": "fuse-overlay", "rootfs_templates": False},
+        {"rootfs_layout": "fuse-overlay", "rootfs_templates": True},
+        {"rootfs_layout": "copy", "rootfs_templates": True},
+        {"gpu": "nv"},
+        {"rootfs_templates": False},
+        {"rootfs_layout": "overlay"},
+    ],
+    ids=str,
+)
+def test_the_rootfs_layout_refusal_matches_the_published_enroot_provider(
+    monkeypatch, fuse_tools, tmp_path, options, job_default, tools
+):
+    """Against the installed hpc-sandbox (0.7 on): enroot refuses a layout when listing tasks exactly when building
+    the provider would fail or when fuse-overlay lacks its tools."""
+
+    hpc_sandbox = pytest.importorskip("hpc_sandbox")
+    if "hpc-sandbox/fuse-overlay-v1" not in getattr(hpc_sandbox.EnrootProvider, "snapshot_formats", ()):
+        pytest.skip("this hpc-sandbox has no enroot fuse-overlay (it came with 0.7)")
+    if job_default:
+        monkeypatch.setenv("HPC_SANDBOX_ROOTFS_LAYOUT", job_default)
+    else:
+        monkeypatch.delenv("HPC_SANDBOX_ROOTFS_LAYOUT", raising=False)
+    fuse_tools(tools)
+    try:
+        built = hpc_sandbox.EnrootProvider(scratch_root=str(tmp_path), image_cache=str(tmp_path), **options)
+        layout = getattr(built, "rootfs_layout", "copy")
+    except (TypeError, ValueError):
+        layout = None
+
+    refusal = rootfs_layout_refusal("enroot", options)
+
+    assert (refusal is None) is (layout == "copy" or (layout == "fuse-overlay" and tools)), (refusal, layout)
 
 
 @pytest.mark.parametrize("tools", [True, False], ids=["fuse-tools", "no-fuse-tools"])
