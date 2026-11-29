@@ -502,6 +502,7 @@ async def _run_and_grade(
             placement=placement,
             builtins=route.builtins,
             timeout_s=agent_timeout(config, session),
+            harness_timeout_s=route.harness_timeout_s,
             max_steps=max_steps,
             mcp_url=mcp_url,
             toolchain=setup.toolchain_path(placement),

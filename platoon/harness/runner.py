@@ -193,6 +193,7 @@ class HarnessRunner:
         model: str = DEFAULT_MODEL,
         builtins: BuiltinsMode = "default",
         timeout_s: float | None = None,
+        harness_timeout_s: float | None = None,
         max_steps: int | None = None,
         mcp_url: str | None = None,
         toolchain: str | None = None,
@@ -247,8 +248,9 @@ class HarnessRunner:
                 await host.copy(source, host.resolve(path))
             no_proxy = ",".join(filter(None, (os.environ.get("NO_PROXY"), LOOPBACK_HOSTS)))
             env = {"NO_PROXY": no_proxy, "no_proxy": no_proxy, **rendered.env}
+            spec_timeout = harness_timeout_s if harness_timeout_s is not None else spec.timeout_s
             exit_code, output, timed_out = await host.launch(
-                rendered.argv, env=env, timeout_s=_earliest(spec.timeout_s, timeout_s), log_path=log_path
+                rendered.argv, env=env, timeout_s=_earliest(spec_timeout, timeout_s), log_path=log_path
             )
             final_message = await _final_message(spec, rendered, host, output)
         finally:
