@@ -72,8 +72,12 @@ MessageRole = Literal["assistant", "user", "system", "tool", "function"]
 MIN_CONTEXT_HEADROOM_TOKENS = 1
 
 # Render kwargs a request may forward from its ``chat_template_kwargs`` (top level, or inside
-# ``extra_body``) into ``renderer.build_generation_prompt``.
+# ``extra_body``) into ``renderer.build_generation_prompt``: switches, read as booleans ...
 CHAT_TEMPLATE_RENDER_KWARGS = ("enable_thinking", "preserve_thinking")
+# ... and settings, read as strings: ``reasoning_effort``, which a chat template such as gpt-oss's or Qwen3.8's reads,
+# so a program can sample each rollout of one policy at an effort of its own (``chat_template_kwargs`` only: a
+# top-level ``reasoning_effort``, which clients send unasked, still means only ``"none"``).
+CHAT_TEMPLATE_RENDER_STR_KWARGS = ("reasoning_effort",)
 
 # ``sample_async`` round trips slower than this are logged.
 SLOW_SAMPLE_SECONDS = 30.0
@@ -496,7 +500,7 @@ class RenderRequest:
     kwargs."""
 
     tools: list[dict[str, Any]] | None = None
-    render_kwargs: dict[str, bool] | None = None
+    render_kwargs: dict[str, bool | str] | None = None
 
     @classmethod
     def from_params(cls, params: Mapping[str, Any]) -> RenderRequest:
@@ -506,18 +510,28 @@ class RenderRequest:
         become the plain functions a policy is shown (:func:`chat_tools`), the same for every renderer and for a
         hosted model; a tool no model can call is refused.  Clients that keep ``extra_body`` as its own key and those
         that merge it into the body (the OpenAI SDK) are both read, and a top-level ``chat_template_kwargs`` overrides
-        the one in ``extra_body``.  Only ``reasoning_effort == "none"`` is honoured, as ``enable_thinking=False``.  A
-        ``tool_choice`` other than ``auto`` and ``none`` is refused (:func:`check_tool_choice`); those two are
-        accepted and not used.
+        the one in ``extra_body``.  From ``chat_template_kwargs``, ``enable_thinking`` and ``preserve_thinking`` are
+        read as booleans and ``reasoning_effort`` as a string (any other type is refused, as a ValueError); a renderer
+        whose ``build_generation_prompt`` does not take one ignores it, and the gateway logs that.  A top-level
+        ``reasoning_effort``, which clients send unasked, is honoured only as ``"none"``, which means
+        ``enable_thinking=False``.  A ``tool_choice`` other than ``auto`` and ``none`` is refused
+        (:func:`check_tool_choice`); those two are accepted and not used.
         """
         tools = chat_tools(params.get("tools"))
         check_tool_choice(params.get("tool_choice"))
         template_kwargs = chat_template_kwargs(params)
-        render_kwargs: dict[str, bool] = {
+        render_kwargs: dict[str, bool | str] = {
             key: bool(template_kwargs[key])
             for key in CHAT_TEMPLATE_RENDER_KWARGS
             if template_kwargs.get(key) is not None
         }
+        for key in CHAT_TEMPLATE_RENDER_STR_KWARGS:
+            value = template_kwargs.get(key)
+            if value is None:
+                continue
+            if not isinstance(value, str) or not value:
+                raise ValueError(f"Invalid chat_template_kwargs.{key}: {value!r} is not a non-empty string")
+            render_kwargs[key] = value
         if params.get("reasoning_effort", _extra_body(params).get("reasoning_effort")) == "none":
             render_kwargs["enable_thinking"] = False
         return cls(tools=tools, render_kwargs=render_kwargs or None)

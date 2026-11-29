@@ -84,7 +84,7 @@ def test_a_toolchain_that_is_not_built_is_refused_with_what_builds_it(tmp_path, 
     problem = toolchain_problem(spec, ref="openhands")
 
     described = (
-        "harness openhands@1.54.0.post1 runs from the toolchain openhands-1.54.0, which a run never builds, and it is "
+        "harness openhands@1.54.0.post2 runs from the toolchain openhands-1.54.0, which a run never builds, and it is "
         "not "
         f"built there (toolchain root {root})"
     )

@@ -247,7 +247,10 @@ marked `child_rollout.failed_to_open` with its task.
   (`ep.inspect` raises `ValueError`).
 
 CLI roots follow (M17), lifting the refusals in `Episode.run` and `platoon/train/auto.py`: until then loading refuses a
-parent entry whose harness is a TOML spec, and only children run CLI harnesses.
+parent entry whose harness is a TOML spec, and only children run CLI harnesses. The root of an entry's own spec under
+a program of its own, launched once with the options the program chooses (`ep.run(options=...)`), graded by the
+spec's failure rules, is built ahead of the rest of M17, in "feat: Run TOML spec roots under episode programs"
+(`platoon.harness.spec_episode`); what stays for M17 is a CLI root whose children are CLI harnesses.
 
 **2.7 Datum parity,** the acceptance test of child rollouts (M10). Under a scripted model (recorded completions and
 logprobs; the fake records each request's sampling parameters and token limit, and the gateway each call's cap, since a

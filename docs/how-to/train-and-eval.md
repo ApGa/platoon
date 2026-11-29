@@ -1827,7 +1827,7 @@ and `gpt_oss_medium_reasoning`. platoon adds `chat_template`:
 |---|---|---|
 | `enable_thinking` | true | Passed to the template; a request may override it through `chat_template_kwargs` |
 | `preserve_thinking` | unset | Passed to the template when set; a request may override it |
-| `reasoning_effort` | unset | Passed to the template when set |
+| `reasoning_effort` | unset | Passed to the template when set; a request may override it through `chat_template_kwargs` (an episode program can so give each rollout its own effort: [Programs over a TOML spec](../tutorials/programs.md#programs-over-a-toml-spec)) |
 | `chat_template_kwargs` | `{}` | Any other template variables |
 | `tool_call_parser` | `auto` | The [tool-call parser](models-and-tool-calling.md#set-the-parser): `auto`, a parser's name, `package.module:attr` or `none` |
 | `reasoning_tags` | `auto` | The reasoning tags, when the model's are not its format's: a pair such as `["<think>", "</think>"]`, or `none` |

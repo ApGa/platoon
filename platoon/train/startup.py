@@ -282,6 +282,7 @@ def worker_preload(
     built ahead; ``extra`` is the run's own list of modules (``workflow_config.worker_preload``), imported after the
     derived ones."""
 
+    from platoon.programs import is_default_program
     from platoon.train.auto import environment_routes
     from platoon.train.components import HARNESS_ROLLOUT
 
@@ -307,7 +308,8 @@ def worker_preload(
             modules += harness_modules
             functions = functions or function
             prepare.append({"ref": f"{_THIS}:warm_harness", "kwargs": {"ref": ref}})
-        if functions and rollout == HARNESS_ROLLOUT:  # a TOML spec runs no episode program
+        # A TOML spec runs under a program other than single as its episode's root (platoon.harness.spec_episode).
+        if (functions or not is_default_program(route.program)) and rollout == HARNESS_ROLLOUT:
             modules += _program_modules(route.program)
             prepare.append({"ref": f"{_THIS}:warm_program", "kwargs": {"name": route.program}})
         service = route.service or ""

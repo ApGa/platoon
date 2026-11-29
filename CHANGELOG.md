@@ -125,6 +125,30 @@ release, require a range such as `platoon[tinker,ors]>=0.6,<0.7`.
   [Train several policies in lockstep](docs/how-to/train-and-eval.md#train-several-policies-in-lockstep-experimental),
   and the two-agent lockstep example ask for it before two adapters train on one service.
 
+- **A TOML harness spec runs under an episode program of your own, as its episode's root.** An entry whose harness
+  is a TOML spec (a CLI agent such as `openhands` or `mini-swe-agent`) ran it directly, and a config that named any
+  other program than `single` for it did not load. Under a program of the entry's own, the spec is now the root of the
+  program's episode (`platoon.harness.spec_episode`): `ep.run(options=...)` launches the entry's spec once, with the
+  options the program chooses in place of the entry's `harness_options`, which the spec checks (options it does not
+  take end the rollout as a `harness_config` error); `ep.grade()` grades it with the spec's own failure rules, as
+  `single` does; and `ep.options`, `ep.judge_endpoint()`, finalizers, `ep.snapshot()` and `ep.draw` work as for a
+  function harness. `run()` may name only the entry's spec, whose toolchain and sandbox needs are prepared before the
+  session opens, and takes no `goal`. A program can so run each rollout of a group at its own settings, such as a
+  reasoning effort ([Programs over a TOML spec](docs/tutorials/programs.md#programs-over-a-toml-spec)). Under
+  `single` a spec runs as before, and `gym` and `platoon-harness`, which run function harnesses only, still refuse a
+  spec when the config loads. A spec on a task table loads under a program of your own, which may set its outcome.
+  This builds the roots of RFC 0022's M17 for an entry's own spec.
+- **A request's reasoning effort reaches the chat template: `chat_template_kwargs.reasoning_effort`.** The gateway
+  forwarded only `enable_thinking` and `preserve_thinking` from a request's `chat_template_kwargs`, so one policy
+  sampled every call at its renderer's `reasoning_effort`. It now forwards `reasoning_effort` too, as a string, to a
+  renderer whose `build_generation_prompt` takes it: platoon's chat-template renderer, and its aliases, render that
+  call with it in place of their own setting; a renderer that takes none ignores it, and the gateway logs that. A
+  top-level `reasoning_effort`, which clients send unasked, still means only `"none"` (thinking off).
+- **`openhands` takes a reasoning effort: its option `reasoning_effort`.** Other than `default`, it is sent with each
+  of the agent's model calls, its condensations' included, as `chat_template_kwargs.reasoning_effort` (the SDK's own
+  `reasoning_effort` is sent only for models the SDK knows). The spec is `openhands@1.54.0.post2`; its launch gains
+  `--reasoning-effort`, and its defaults run as before.
+
 ### Changes
 
 - A pydantic model that is the options schema of a task sampler, a group admission rule, a credit estimator or a
