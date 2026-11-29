@@ -1197,8 +1197,9 @@ def run_components(config: Any, *, split: str | None = None) -> list[dict[str, A
         if environment.workflow != "group_rollout":
             describe = functools.partial(_describe_registry_component, "workflow")
             add("workflow", environment.workflow, label, "workflow", describe)
-    problems += _check_options(environments, records, phases=config_phases(config, split))
-    problems += _check_program_options(config, environments, records, phases=config_phases(config, split))
+    phases = config_phases(config, split)
+    problems += _check_options(environments, records, phases=phases)
+    problems += _check_program_options(config, environments, records, phases=phases)
     problems += _check_service_options(environments, records)
     samplers: list[dict[str, Any]] = []
     rules: list[dict[str, Any]] = []

@@ -31,6 +31,7 @@ renders a launch or runs the program, so a schema is the one place that says wha
 from __future__ import annotations
 
 import copy
+import dataclasses
 import enum
 import inspect
 import json
@@ -38,6 +39,7 @@ import logging
 import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
@@ -195,20 +197,21 @@ def schema_options(schema: Any, *, name: str = "it") -> SchemaOptions:
     beside harnesses).  A dataclass's options are checked as config sections are (each unknown key with a
     did-you-mean, each wrong type with its path), and a ``ValueError`` its ``__post_init__`` raises, or each problem
     of a :class:`~platoon.utils.config.ConfigError` it raises, becomes a line under the field it names (a message
-    that begins with a field's name and a colon) or under the options; a pydantic model's errors each name their
-    location, and a key of the options that a model does not take (neither a field's name nor its alias) is refused
-    as a config section's unknown key is, with a did-you-mean, unless the model keeps such keys (``extra="allow"``).
-    Nested models keep pydantic's own rules."""
+    that begins with a field's name, or a dotted path below one, and a colon) or under the options; a pydantic
+    model's errors each name their location, and a key of the options that a model does not take (neither a field's
+    name nor its alias) is refused as a config section's unknown key is, with a did-you-mean, unless the model keeps
+    such keys (``extra="allow"``).  Nested models keep pydantic's own rules."""
 
     return SchemaOptions(schema, name=name)
 
 
 def _field_line(where: str, message: str, fields: set[str]) -> str:
     """A problem a dataclass's checks raised, under ``where``: under the field it names, when it begins with one of
-    ``fields`` and a colon (``explore: must be between 0 and 1``)."""
+    ``fields``, or a dotted path below one, and a colon (``explore: must be between 0 and 1``,
+    ``by_role.solver.options.key: ...``)."""
 
     field_name, colon, rest = message.partition(":")
-    if colon and field_name in fields:
+    if colon and field_name.split(".", 1)[0] in fields and " " not in field_name:
         return f"{where}.{field_name}:{rest}"
     return f"{where}: {message}"
 
@@ -312,6 +315,20 @@ def program_options(environment: EnvironmentConfig, phase: Phase) -> dict[str, A
     return deep_merge(own, environment.eval_overrides.program_options)
 
 
+def _entry_for_phase(environment: EnvironmentConfig, phase: Phase) -> EnvironmentConfig:
+    """A copy of ``environment`` as its rollouts of ``phase`` run it: for ``eval``, with its ``eval_overrides`` merged
+    over its harness and program options."""
+
+    copied = copy.deepcopy(environment)
+    if phase == "train":
+        return copied
+    return dataclasses.replace(
+        copied,
+        harness_options=harness_options(environment, phase),
+        program_options=program_options(environment, phase),
+    )
+
+
 @dataclass(frozen=True)
 class CheckContext:
     """What an episode program's load-time check sees beside its options: the entry, the phase and its rollout config.
@@ -325,8 +342,8 @@ class CheckContext:
     is set where the run executes, is for the program to find out when it runs.  Each field is a copy, so a check that
     changes one changes nothing."""
 
-    # The environments entry, as the config loaded it: its named environment laid under its own keys, and the command
-    # line's overrides applied.
+    # The environments entry, as the rollouts of ``phase`` run it: its named environment laid under its own keys, the
+    # command line's overrides applied, and for ``eval``, its ``eval_overrides`` merged over its options.
     environment: EnvironmentConfig
     # The phase whose options the check got: ``train``, the train split's rollouts, run with the entry's own options;
     # ``eval``, every other split's, with its ``eval_overrides`` merged over them.
@@ -334,8 +351,8 @@ class CheckContext:
     # The rollout config the entry's rollouts of the phase run with: in a training config, the run's (its
     # ``train.workflow_config.rollout_config``, or for ``eval`` its ``eval.workflow_config.rollout_config``) with the
     # entry's own rollout settings laid over it; in an evaluation config, ``inference.workflow.rollout_config`` with the
-    # entry's.
-    rollout: RolloutConfig
+    # entry's; None outside a run config.
+    rollout: RolloutConfig | None
 
 
 def check_program_options(
@@ -376,9 +393,14 @@ def check_program_options(
         return CheckedOptions(values=values)
     refused: dict[str, list[Phase]] = {}  # each refusal, with the phases whose options it refused
     for phase, options in parsed.items():
-        ctx = CheckContext(environment=copy.deepcopy(environment), phase=phase, rollout=copy.deepcopy(rollouts[phase]))
+        ctx = CheckContext(
+            environment=_entry_for_phase(environment, phase),
+            phase=phase,
+            rollout=copy.deepcopy(rollouts[phase]),
+        )
         try:
-            returned = program.check(options, ctx)
+            checked_options = MappingProxyType({}) if program.options_schema is None else options
+            returned = program.check(checked_options, ctx)
         except ValueError as exc:
             refused.setdefault(str(exc) or type(exc).__name__, []).append(phase)
         except Exception as exc:  # a check that fails another way still refuses, and says how

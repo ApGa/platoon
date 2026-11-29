@@ -62,6 +62,8 @@ def harness(
     version: str = "1",
     runtime: Runtime = "inline",
     executes_model_code: bool = False,
+    budget_enforcement: BudgetEnforcement = "harness",
+    path_options: Sequence[str] = (),
 ) -> Callable[[AgentFn], AgentFn]
 ```
 
@@ -71,7 +73,16 @@ Environment configs then name it like a TOML harness spec (`harness: name`).  Th
 naming rule (`platoon.extensions`): lower case, `<owner>-<name>`, with `platoon-*` reserved for core.
 `runtime="inline"`, the only runtime, runs the function in the rollout worker's event loop.
 `executes_model_code` declares that the harness runs code the model wrote; it is recorded with every
-rollout.  The decorator returns the function unchanged:
+rollout.  `budget_enforcement="gateway"` has the model gateway hold each of the harness's agents to its step
+budget, for a harness that cannot honour `ctx.budget` itself, such as one that runs another agent program over
+HTTP: once `out_of_steps` holds for the agent, counting the `policy` calls of the agents it minted over HTTP
+with its own, a `policy` call gets the budget stop, never sampled, and a run that then completes is graded
+`limit`, with reason `budget` (RFC 0009, option A).  `aux` and `judge` calls stay outside the budget.  A
+rollout whose root has no step budget (`rollout_config.max_steps` or the task's) is refused, with a
+`harness_config` error, rather than run unbounded.  `path_options`
+names the options that hold paths of files the harness reads: a relative one that a config file gives is made
+absolute against the file's directory when the config loads, as a service's `path_options` are (RFC 0016,
+section 1).  The decorator returns the function unchanged:
 
     @pt.harness("my-agent", version="2")
     async def my_agent(ctx: pt.AgentContext) -> pt.AgentResult:
@@ -95,6 +106,8 @@ A harness implemented by an async Python function (`platoon.harness.agent.AgentF
 | `runtime` | `Runtime` | required | Where the function runs; `inline` runs it in the rollout worker's event loop. |
 | `executes_model_code` | `bool` | required | The harness runs code the model wrote. |
 | `fn` | `AgentFn` | required | The decorated function. |
+| `budget_enforcement` | `BudgetEnforcement` | `"harness"` | Who stops each of its agents at its step budget: `harness`, the function itself (`ctx.budget`, `out_of_steps`), or `gateway`, the model gateway (RFC 0009, option A). |
+| `path_options` | `tuple[str, ...]` | `()` | The options that hold paths of files the harness reads, which load beside the config file that gives them. |
 | `ref` | `str` | | `name@version`, the key environment configs and trajectories use. Read-only. |
 | `source` | `str` | | `module:qualname` of the function. Read-only. |
 
@@ -579,9 +592,9 @@ changes one changes nothing.
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `environment` | `EnvironmentConfig` | required | The environments entry, as the config loaded it: its named environment laid under its own keys, and the command line's overrides applied. |
+| `environment` | `EnvironmentConfig` | required | The environments entry, as the rollouts of `phase` run it: its named environment laid under its own keys, the command line's overrides applied, and for `eval`, its `eval_overrides` merged over its options. |
 | `phase` | `Phase` | required | The phase whose options the check got: `train`, the train split's rollouts, run with the entry's own options; `eval`, every other split's, with its `eval_overrides` merged over them. |
-| `rollout` | `RolloutConfig` | required | The rollout config the entry's rollouts of the phase run with: in a training config, the run's (its `train.workflow_config.rollout_config`, or for `eval` its `eval.workflow_config.rollout_config`) with the entry's own rollout settings laid over it; in an evaluation config, `inference.workflow.rollout_config` with the entry's. |
+| `rollout` | `RolloutConfig \| None` | required | The rollout config the entry's rollouts of the phase run with: in a training config, the run's (its `train.workflow_config.rollout_config`, or for `eval` its `eval.workflow_config.rollout_config`) with the entry's own rollout settings laid over it; in an evaluation config, `inference.workflow.rollout_config` with the entry's; None outside a run config. |
 
 ## Environments
 
