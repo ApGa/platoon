@@ -53,7 +53,9 @@ def test_the_program_refuses_an_entry_naming_the_extra(tmp_path, capsys, monkeyp
 
     captured = capsys.readouterr()
     assert exited.value.code == cli.EXIT_CONFIG
-    assert f"environments.0.program (train): {INSTALL}" in captured.out + captured.err
+    assert f"environments.0.program: platoon-harness@1, for the entry's train rollouts: {INSTALL}" in (
+        captured.out + captured.err
+    )
     assert not Path(tmp_path / "logs").exists()
 
 

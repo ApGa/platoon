@@ -231,9 +231,10 @@ def test_a_refused_entry_stops_the_config_naming_its_team_file_beside_it(tmp_pat
 
     captured = capsys.readouterr()
     assert exited.value.code == cli.EXIT_CONFIG
-    assert "environments.0.program (train): team roles.solver.model: a trainable team names no model" in (
-        captured.out + captured.err
-    )
+    assert (
+        "environments.0.program: platoon-harness@1, for the entry's train rollouts: "
+        "team roles.solver.model: a trainable team names no model"
+    ) in (captured.out + captured.err)
     assert not Path(tmp_path / "logs").exists()
 
 

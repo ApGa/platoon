@@ -2,34 +2,41 @@
 ``environments`` entries select, per entry and phase, before anything runs, and records them with their defaults.
 
 A component that declares options has a schema (:class:`OptionSchema`): a TOML harness spec through its
-``[options]`` table (:class:`platoon.harness.spec.OptionSpec`).  Function harnesses, episode programs, named
-environments and reward processors take the same path once they declare options (RFC 0016, M2), through
-:func:`option_schema`; until then their options go unchecked, as before.  Task samplers are the first to declare
-options in Python (RFC 0019, section 5): :func:`schema_options` takes a sampler's ``options_schema``, a dataclass, a
-pydantic model or a parser of the options' mapping, and checks ``train.task_sampler_options`` and an entry's
-``task_sampler_options`` against it, core's samplers' when the config loads and the others' where components resolve.
+``[options]`` table (:class:`platoon.harness.spec.OptionSpec`).  Function harnesses, named environments and reward
+processors take the same path once they declare options (RFC 0016, M2), through :func:`option_schema`; until then
+their options go unchecked, as before.  Task samplers are the first to declare options in Python (RFC 0019, section
+5): :func:`schema_options` takes a sampler's ``options_schema``, a dataclass, a pydantic model or a parser of the
+options' mapping, and checks ``train.task_sampler_options`` and an entry's ``task_sampler_options`` against it, core's
+samplers' when the config loads and the others' where components resolve.  Episode programs declare theirs the same
+way (``@pt.program(name, options=..., check=...)``), and an entry sets them in ``program_options``
+(:func:`check_program_options`); a program's ``check`` sees the entry, the phase and the phase's rollout config
+(:class:`CheckContext`).
 
 **Phases.**  ``train`` rollouts run with an entry's own options.  Evaluation rollouts, those of every split but
 ``train`` (the rollouts of ``platoon eval``, and those ``platoon train`` runs when it evaluates), run with the
-entry's ``eval_overrides`` merged over them, key by key (:func:`harness_options`).  The routes that carry options to
-rollout workers are built per phase (``platoon.train.auto.TaskRouter``), so a worker never has to know the phase.
+entry's ``eval_overrides`` merged over them, key by key (:func:`harness_options`, :func:`program_options`).  The
+routes that carry options to rollout workers are built per phase (``platoon.train.auto.TaskRouter``), so a worker
+never has to know the phase.
 
 **Where it runs.** ``platoon train``, ``eval`` and ``rollout``, and ``platoon config validate`` (unless
 ``--no-resolve``), check every entry's options when they resolve the config's components
-(:func:`platoon.extensions.run_components`), and ``lock.json`` records the options each harness ran with, defaults
-included, per entry and phase. The trainer and the evaluator check them again when they build the routes, and a
-rollout worker parses them once more when it renders a launch, so a schema is the one place that says what an option
-means.
-
-**Checks.**  An episode program may declare a load-time ``check(options, ctx)`` (``@pt.program(check=...)``, RFC 0016,
-section 3), which raises ``ValueError`` when the program cannot run an entry: it runs then too, for each entry that
-names the program and each phase, and sees the entry as that phase runs it (:class:`CheckContext`).
+(:func:`platoon.extensions.run_components`), run each program's check, and ``lock.json`` records the options each
+harness and each program ran with, defaults included, per entry and phase.  A program's check reads the phase's
+rollout config, which a training or an evaluation config gives: a config of environments alone, such as the
+environments ``platoon prepare`` loads of a config, has its options checked but runs no check.  The trainer and the
+evaluator check the options again when they build the routes, and a rollout worker parses them once more when it
+renders a launch or runs the program, so a schema is the one place that says what an option means.
 """
 
 from __future__ import annotations
 
 import copy
 import dataclasses
+import enum
+import inspect
+import json
+import logging
+import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
@@ -39,6 +46,8 @@ if TYPE_CHECKING:
     from platoon.config_defs import RolloutConfig
     from platoon.programs import RegisteredProgram
     from platoon.train.components import EnvironmentConfig
+
+logger = logging.getLogger(__name__)
 
 # Which rollouts options apply to: ``train`` rollouts, or evaluation rollouts (every split but ``train``).
 Phase = Literal["train", "eval"]
@@ -129,7 +138,15 @@ class SchemaOptions:
 
         import dataclasses
 
-        from platoon.utils.config import ConfigError, _is_pydantic, build_config, normalize_config, validate_config
+        from platoon.utils.config import (
+            ConfigError,
+            _free_form_model,
+            _is_pydantic,
+            build_config,
+            normalize_config,
+            unknown_key,
+            validate_config,
+        )
 
         values = {} if values is None else values
         if not isinstance(values, Mapping):
@@ -151,16 +168,20 @@ class SchemaOptions:
             except (TypeError, ValueError) as exc:
                 return None, [_field_line(where, str(exc), fields)]
         if _is_pydantic(schema):
+            # A key the model does not take is refused as a config section's is, with a did-you-mean, unless the
+            # model keeps such keys (extra="allow"): by pydantic's default it would vanish without a word.
+            names = _pydantic_names(schema)
+            free_form = _free_form_model(schema)
+            unknown = [] if free_form else [unknown_key(key, names, where) for key in values if key not in names]
+            given = {key: item for key, item in values.items() if free_form or key in names}
             try:
-                return schema.model_validate(dict(values)), []
+                parsed = schema.model_validate(given)
             except Exception as exc:  # pydantic's ValidationError, each error with its location
                 errors = getattr(exc, "errors", None)
                 if not callable(errors):
-                    return None, [f"{where}: {exc}"]
-                return None, [
-                    f"{'.'.join([where, *map(str, error.get('loc', ()))])}: {error.get('msg', 'invalid')}"
-                    for error in errors()
-                ]
+                    return None, [*unknown, f"{where}: {exc}"]
+                return None, [*unknown, *(_pydantic_line(schema, where, error) for error in errors())]
+            return (None, unknown) if unknown else (parsed, [])
         if callable(schema):
             try:
                 return schema(dict(values)), []
@@ -177,7 +198,9 @@ def schema_options(schema: Any, *, name: str = "it") -> SchemaOptions:
     did-you-mean, each wrong type with its path), and a ``ValueError`` its ``__post_init__`` raises, or each problem
     of a :class:`~platoon.utils.config.ConfigError` it raises, becomes a line under the field it names (a message
     that begins with a field's name, or a dotted path below one, and a colon) or under the options; a pydantic
-    model's errors each name their location."""
+    model's errors each name their location, and a key of the options that a model does not take (neither a field's
+    name nor its alias) is refused as a config section's unknown key is, with a did-you-mean, unless the model keeps
+    such keys (``extra="allow"``).  Nested models keep pydantic's own rules."""
 
     return SchemaOptions(schema, name=name)
 
@@ -193,13 +216,36 @@ def _field_line(where: str, message: str, fields: set[str]) -> str:
     return f"{where}: {message}"
 
 
+def _pydantic_names(model: Any) -> list[str]:
+    """The keys a pydantic model takes: its fields' names and aliases."""
+
+    return [alias for name, info in model.model_fields.items() for alias in (name, info.alias) if alias]
+
+
+def _pydantic_line(model: Any, where: str, error: Mapping[str, Any]) -> str:
+    """One of a pydantic model's validation errors under ``where``, at its location: a key of the options that a model
+    which forbids extra keys does not take as a config section's unknown key, with a did-you-mean among its fields."""
+
+    from platoon.utils.config import unknown_key
+
+    location = tuple(map(str, error.get("loc", ())))
+    if error.get("type") == "extra_forbidden" and len(location) == 1:
+        return unknown_key(location[0], _pydantic_names(model), where)
+    return f"{'.'.join([where, *location])}: {error.get('msg', 'invalid')}"
+
+
 def _plain(value: Any) -> Any:
-    """``value`` as JSON data: mappings with string keys, lists for tuples."""
+    """``value`` as JSON data: mappings with string keys, lists for tuples, an enum member as its value and a path as
+    its text, as a config writes them."""
 
     if isinstance(value, Mapping):
         return {str(key): _plain(item) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
         return [_plain(item) for item in value]
+    if isinstance(value, enum.Enum):
+        return _plain(value.value)
+    if isinstance(value, os.PathLike):
+        return os.fspath(value)
     return value
 
 
@@ -257,81 +303,142 @@ def check_harness_options(
     return CheckedOptions(values=values)
 
 
-@dataclass(frozen=True)
-class CheckContext:
-    """What an episode program's load-time ``check(options, ctx)`` sees of the config (RFC 0016, section 3): the
-    entry, as one phase runs it, and the entry's rollout config for that phase.  A check reads these and nothing else;
-    whether a server answers, or a file exists where the run executes, is for the program to find out when it runs."""
+def program_options(environment: EnvironmentConfig, phase: Phase) -> dict[str, Any]:
+    """The ``program_options`` an entry's rollouts of ``phase`` run with: its own, and for ``eval`` its
+    ``eval_overrides.program_options`` merged over them, key by key."""
 
-    # The ``environments`` entry, as the rollouts of ``phase`` run it: for ``eval``, with its ``eval_overrides`` merged
-    # over its own keys.  A copy: a check cannot change the config.
-    environment: EnvironmentConfig
-    # ``train`` or ``eval``.
-    phase: Phase
-    # The rollout config the entry's rollouts of ``phase`` run with: the phase's (a training config's ``train`` or
-    # ``eval`` workflow's, an evaluation config's ``inference.workflow``'s) with the entry's own rollout settings laid
-    # over it; None for a config of environments alone.  A copy, too.
-    rollout: RolloutConfig | None
+    from platoon.utils.config import deep_merge
 
-
-def check_program(
-    program: RegisteredProgram, config: Any, environment: EnvironmentConfig, *, where: str, phases: Sequence[Phase]
-) -> list[str]:
-    """Run ``program``'s ``check`` on an entry for each of ``phases``, and return each refusal as a problem that names
-    the entry (``where``, its dotted path) and the phase.  ``options`` is the empty mapping, as a program declares no
-    options yet.  A check that raises anything but ``ValueError`` refuses too: one that cannot decide lets no config
-    through."""
-
-    if program.check is None:
-        return []
-    problems: list[str] = []
-    for phase in phases:
-        context = CheckContext(
-            environment=_entry_for_phase(environment, phase),
-            phase=phase,
-            rollout=copy.deepcopy(_rollout_config(config, environment, phase)),
-        )
-        try:
-            program.check(MappingProxyType({}), context)
-        except ValueError as exc:
-            problems.append(f"{where}.program ({phase}): {exc}")
-        except Exception as exc:
-            problems.append(f"{where}.program ({phase}): its check raised {type(exc).__name__}: {exc}")
-    return problems
+    own = copy.deepcopy(dict(environment.program_options))
+    if phase == "train":
+        return own
+    return deep_merge(own, environment.eval_overrides.program_options)
 
 
 def _entry_for_phase(environment: EnvironmentConfig, phase: Phase) -> EnvironmentConfig:
     """A copy of ``environment`` as its rollouts of ``phase`` run it: for ``eval``, with its ``eval_overrides`` merged
-    over its harness options."""
+    over its harness and program options."""
 
     copied = copy.deepcopy(environment)
     if phase == "train":
         return copied
-    return dataclasses.replace(copied, harness_options=harness_options(environment, phase))
+    return dataclasses.replace(
+        copied,
+        harness_options=harness_options(environment, phase),
+        program_options=program_options(environment, phase),
+    )
 
 
-def _rollout_config(config: Any, environment: EnvironmentConfig, phase: Phase) -> RolloutConfig | None:
-    """The rollout config of ``environment``'s rollouts of ``phase`` (:attr:`CheckContext.rollout`): the phase's, with
-    the entry's own rollout settings laid over it when it sets any (:mod:`platoon.train.entry_settings`), and the
-    phase's own where those do not build, which loading reports where it checks them."""
+@dataclass(frozen=True)
+class CheckContext:
+    """What an episode program's load-time check sees beside its options: the entry, the phase and its rollout config.
 
-    from platoon.train import entry_settings
+    A program's ``check`` (``@pt.program(name, options=..., check=...)``, RFC 0016, section 3) is called when a
+    training or an evaluation config loads, before anything runs, for each entry that runs the program and once for
+    each phase the command runs (``platoon train`` runs ``eval`` too when it evaluates), with that phase's options
+    parsed; it refuses the entry by raising ``ValueError``.  A config of environments alone, a file that such configs
+    extend, gives no run's rollout config, so its checks wait for the configs that run it; so does ``platoon prepare``,
+    which loads only a config's environments.  A check reads the config only: whether a server answers, or a variable
+    is set where the run executes, is for the program to find out when it runs.  Each field is a copy, so a check that
+    changes one changes nothing."""
 
-    if hasattr(config, "inference"):
-        if not entry_settings.sets_anything(environment):
-            return config.inference.workflow.rollout_config
-        # The split named after the phase is one of it: ``train``, or ``eval``, which takes ``eval_overrides`` as
-        # every split but ``train`` does.
-        return entry_settings.evaluation_rollout_configs(config, phase).get(environment.label)
-    section = getattr(config, phase, None)
-    run = getattr(getattr(section, "workflow_config", None), "rollout_config", None)
-    if run is None or not entry_settings.sets_anything(environment):
-        return run
-    settings, _ = entry_settings.build(config)
-    own = settings.get(environment.label)
-    if own is None:
-        return run
-    return getattr(own.train if phase == "train" else own.eval, "rollout_config", run)
+    # The environments entry, as the rollouts of ``phase`` run it: its named environment laid under its own keys, the
+    # command line's overrides applied, and for ``eval``, its ``eval_overrides`` merged over its options.
+    environment: EnvironmentConfig
+    # The phase whose options the check got: ``train``, the train split's rollouts, run with the entry's own options;
+    # ``eval``, every other split's, with its ``eval_overrides`` merged over them.
+    phase: Phase
+    # The rollout config the entry's rollouts of the phase run with: in a training config, the run's (its
+    # ``train.workflow_config.rollout_config``, or for ``eval`` its ``eval.workflow_config.rollout_config``) with the
+    # entry's own rollout settings laid over it; in an evaluation config, ``inference.workflow.rollout_config`` with the
+    # entry's; None outside a run config.
+    rollout: RolloutConfig | None
+
+
+def check_program_options(
+    environment: EnvironmentConfig,
+    program: RegisteredProgram,
+    *,
+    where: str,
+    phases: Sequence[Phase] = PHASES,
+    rollouts: Mapping[Phase, RolloutConfig] | None = None,
+) -> CheckedOptions:
+    """Check an entry's options for its episode program against the program's schema
+    (``@pt.program(name, options=...)``), and with ``rollouts``, the entry's rollout config of each of ``phases``, run
+    the program's ``check`` for each (:class:`CheckContext`).
+
+    ``where`` is the entry's dotted path (``environments.0``).  The entry's own ``program_options`` are checked where
+    they are written, and so are its ``eval_overrides.program_options``, merged over them as evaluation rollouts run
+    them, whatever ``phases`` says, so a mistake in either is found before any rollout of either phase.  A program
+    that declares no options takes none.  The values are each phase's options as JSON data, defaults included (empty
+    for a program without a schema; for a parser, the mapping it returned, else the options as written), and the
+    program's check runs on each phase's options parsed: a ``ValueError`` it raises refuses the config with its
+    message, under ``<where>.program``, naming the program and the phases it refused; any other exception is reported
+    the same way, with its type, and so is a check that returns an awaitable (an ``async def``), which never ran.
+    Without ``rollouts`` the check does not run, as when the trainer checks the options again where it builds a route.
+    """
+
+    schema = schema_options(program.options_schema, name=f"program {program.ref}")
+    own = f"{where}.program_options"
+    problems = schema.option_problems(environment.program_options, own)
+    if environment.eval_overrides.program_options:
+        written = f"{where}.eval_overrides.program_options"
+        merged = schema.option_problems(program_options(environment, "eval"), written)
+        problems += [line for line in merged if line.replace(written, own) not in problems]  # not the entry's own
+    if problems:
+        return CheckedOptions(problems=problems)
+    parsed = {phase: schema.parse(program_options(environment, phase), own) for phase in phases}
+    values = {phase: _recorded(schema, found, program_options(environment, phase)) for phase, found in parsed.items()}
+    if rollouts is None or program.check is None:
+        return CheckedOptions(values=values)
+    refused: dict[str, list[Phase]] = {}  # each refusal, with the phases whose options it refused
+    for phase, options in parsed.items():
+        ctx = CheckContext(
+            environment=_entry_for_phase(environment, phase),
+            phase=phase,
+            rollout=copy.deepcopy(rollouts[phase]),
+        )
+        try:
+            checked_options = MappingProxyType({}) if program.options_schema is None else options
+            returned = program.check(checked_options, ctx)
+        except ValueError as exc:
+            refused.setdefault(str(exc) or type(exc).__name__, []).append(phase)
+        except Exception as exc:  # a check that fails another way still refuses, and says how
+            refused.setdefault(f"its check raised {type(exc).__name__}: {exc}", []).append(phase)
+        else:
+            if inspect.isawaitable(returned):  # an async check: what it would refuse is never known
+                close = getattr(returned, "close", None)
+                if callable(close):
+                    close()  # a coroutine that never runs, closed so that it warns of nothing
+                refused.setdefault(
+                    "its check is async, so it never ran: a check is a plain function check(options, ctx)", []
+                ).append(phase)
+    return CheckedOptions(
+        values=values,
+        problems=[
+            f"{where}.program: {program.ref}, for the entry's {' and '.join(refusing)} rollouts: {message}"
+            for message, refusing in refused.items()
+        ],
+    )
+
+
+def _recorded(schema: SchemaOptions, parsed: Any, written: Mapping[str, Any]) -> dict[str, Any]:
+    """What ``lock.json`` records of a program's options, parsed by ``schema`` from ``written``: as JSON data, defaults
+    included, so for a parser that returns a mapping, that mapping, with the defaults it filled in.  (``as_json``
+    gives a parser's options as written, which task samplers' fingerprints keep reading.)  Options parsed into values
+    that JSON cannot hold are recorded as written, with a warning, so that they never stop the run's record."""
+
+    recorded = _plain(dict(parsed)) if isinstance(parsed, Mapping) else schema.as_json(parsed, written)
+    try:
+        json.dumps(recorded)
+    except (TypeError, ValueError) as exc:
+        logger.warning(
+            "%s's options parse into values that lock.json cannot hold (%s): it records them as written",
+            schema.name,
+            exc,
+        )
+        return _plain(dict(written))
+    return recorded
 
 
 def config_phases(config: Any, split: str | None = None) -> tuple[Phase, ...]:
@@ -371,11 +478,12 @@ __all__ = [
     "Phase",
     "SchemaOptions",
     "check_harness_options",
-    "check_program",
+    "check_program_options",
     "config_phases",
     "harness_options",
     "lock_record",
     "option_schema",
     "phase_of",
+    "program_options",
     "schema_options",
 ]

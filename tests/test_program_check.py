@@ -104,7 +104,9 @@ def test_a_program_check_refuses_an_entry_at_load(tmp_path, capsys, monkeypatch,
     assert _exit_code([*command.split(), str(path)]) == cli.EXIT_CONFIG
 
     captured = capsys.readouterr()
-    assert f"environments.0.program (train): {REFUSAL}" in captured.out + captured.err
+    assert f"environments.0.program: checktest-delegating@1, for the entry's train rollouts: {REFUSAL}" in (
+        captured.out + captured.err
+    )
     assert "Traceback" not in captured.err
     assert not (tmp_path / "logs").exists()  # nothing of a run was written
 
@@ -136,7 +138,10 @@ def test_a_check_that_cannot_decide_refuses(tmp_path):
     with pytest.raises(ConfigError) as error:
         run_components(config)
 
-    assert error.value.problems == ["environments.0.program (train): its check raised KeyError: 'rubric'"]
+    assert error.value.problems == [
+        "environments.0.program: checktest-undecided@1, for the entry's train rollouts: its check raised KeyError: "
+        "'rubric'"
+    ]
 
 
 @pytest.mark.parametrize("command", [["eval"], ["rollout", "--task", "t1"]], ids=["eval", "rollout"])
@@ -147,7 +152,9 @@ def test_eval_and_rollout_refuse_an_entry_a_program_check_refuses(tmp_path, caps
     assert _exit_code([command[0], str(path), *command[1:]]) == cli.EXIT_CONFIG
 
     captured = capsys.readouterr()
-    assert f"environments.0.program (eval): {REFUSAL}" in captured.out + captured.err
+    assert f"environments.0.program: checktest-delegating@1, for the entry's eval rollouts: {REFUSAL}" in (
+        captured.out + captured.err
+    )
     assert "Traceback" not in captured.err
     assert sorted(tmp_path.iterdir()) == [path]  # nothing of a run was written
 
