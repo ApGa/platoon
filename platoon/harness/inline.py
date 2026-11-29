@@ -191,7 +191,12 @@ class InlineAgentContext:
             response = self.runtime.gateway.budget_stop(self.agent)
         else:
             response = await self.runtime.gateway.chat(self.agent, request, kind=kind)
-        return ChatReply(call_id=response.call_id, message=response.message(), finish_reason=response.finish_reason)
+        return ChatReply(
+            call_id=response.call_id,
+            message=response.message(),
+            finish_reason=response.finish_reason,
+            unparsed_tool_calls=response.unparsed_tool_calls,
+        )
 
     # ------------------------------------------------------------------ tools
 

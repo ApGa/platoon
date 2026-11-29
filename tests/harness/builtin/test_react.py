@@ -139,3 +139,104 @@ async def test_react_ends_with_the_text_of_the_result_that_finished_the_episode(
 
     assert run.result == AgentResult("completed", final_message=f"You guessed the number {target} correctly!")
     assert len(sampler.calls) == 1
+
+
+def test_react_extended_options_validation():
+    opts = ReactOptions.from_mapping(
+        {
+            "stop_on_unparsed_tool_call": True,
+            "condenser_max_tokens": 1000,
+            "context_window_tokens": 4096,
+            "reply_reserve_tokens": 512,
+        }
+    )
+    assert opts.stop_on_unparsed_tool_call is True
+    assert opts.condenser_max_tokens == 1000
+    assert opts.context_window_tokens == 4096
+    assert opts.reply_reserve_tokens == 512
+
+    with pytest.raises(ValueError, match="stop_on_unparsed_tool_call"):
+        ReactOptions.from_mapping({"stop_on_unparsed_tool_call": "yes"})
+    with pytest.raises(ValueError, match="condenser_max_tokens"):
+        ReactOptions.from_mapping({"condenser_max_tokens": -1})
+    with pytest.raises(ValueError, match="context_window_tokens"):
+        ReactOptions.from_mapping({"context_window_tokens": -10})
+    with pytest.raises(ValueError, match="reply_reserve_tokens"):
+        ReactOptions.from_mapping({"reply_reserve_tokens": -1})
+
+
+@pytest.mark.asyncio
+async def test_react_stop_on_unparsed_tool_call_and_condensation():
+    from platoon.harness.builtin.react import condense_messages, fit_context, react
+
+    class _FakeCtx:
+        def __init__(self, replies: list[ChatReply], options: dict[str, Any]):
+            from types import SimpleNamespace
+
+            self.instruction = "Solve it."
+            self.max_steps = 5
+            self.budget = SimpleNamespace(remaining=lambda: 10)
+            self.options = options
+            self.replies = list(replies)
+            self.chat_calls: list[tuple[str, list[dict[str, Any]]]] = []
+
+        async def list_tools(self):
+            return []
+
+        async def chat(self, messages, *, tools=None, kind="policy", **sampling):
+            del tools, sampling
+            self.chat_calls.append((kind, list(messages)))
+            return self.replies.pop(0)
+
+        async def call_tool(self, name, arguments):
+            return ToolResult.text(f"{name}:{arguments}")
+
+        async def finish(self, answer):
+            return ToolResult.text(answer, finished=True)
+
+    # Unparsed tool call stops episode immediately as completed (so it is graded, not dropped as infra error).
+    bad_reply = ChatReply(
+        "c0",
+        {"role": "assistant", "content": "<tool_call>bad"},
+        "stop",
+        unparsed_tool_calls=1,
+    )
+    ctx = _FakeCtx([bad_reply], {"stop_on_unparsed_tool_call": True})
+    result = await react(ctx)  # type: ignore[arg-type]
+    assert result.status == "completed"
+    assert result.error == "unparsed tool call"
+
+    # Condensation summarizes older middle turns in place via an aux call.
+    aux_reply = ChatReply("aux0", {"role": "assistant", "content": "Summary of earlier work."}, "stop")
+    ctx2 = _FakeCtx([aux_reply], {})
+    long_history = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "initial task"},
+        {"role": "assistant", "content": "step 1 " * 200},
+        {"role": "tool", "tool_call_id": "t1", "content": "obs 1 " * 200},
+        {"role": "assistant", "content": "step 2 " * 200},
+        {"role": "tool", "tool_call_id": "t2", "content": "obs 2 " * 200},
+        {"role": "assistant", "content": "step 3"},
+        {"role": "tool", "tool_call_id": "t3", "content": "obs 3"},
+    ]
+    before_len = len(long_history)
+    condensed = await condense_messages(ctx2, long_history, None, {}, condenser_max_tokens=400)  # type: ignore[arg-type]
+    assert condensed is True
+    assert ctx2.chat_calls and ctx2.chat_calls[0][0] == "aux"
+    assert len(long_history) < before_len
+    assert any("Summary of earlier work." in str(m.get("content", "")) for m in long_history)
+
+    # fit_context elides older tool outputs in place to respect context_window_tokens - reply_reserve_tokens.
+    big_history = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "initial task"},
+        {"role": "assistant", "content": "step 1 " * 400},
+        {"role": "tool", "tool_call_id": "t1", "content": "obs 1 " * 400},
+        {"role": "assistant", "content": "step 2 " * 400},
+        {"role": "tool", "tool_call_id": "t2", "content": "obs 2 " * 400},
+        {"role": "assistant", "content": "step 3 " * 400},
+        {"role": "tool", "tool_call_id": "t3", "content": "obs 3 " * 400},
+    ]
+    elided = fit_context(big_history, None, context_window_tokens=3000, reply_reserve_tokens=200)
+    assert elided > 0
+    assert any("earlier" in str(m.get("content", "")) for m in big_history)

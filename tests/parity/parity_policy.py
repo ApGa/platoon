@@ -188,14 +188,25 @@ class ScriptedSampler:
             | {"stop": list(sampling_params.stop or [])}
         )
         self.calls += 1
-        sequence = {
-            "stop_reason": "stop",
-            "tokens": tokens,
-            # Functions of the tokens alone: any mode that samples the same tokens records the same values.
-            "logprobs": [-((token * 7 + index) % 23 + 1) / 16 for index, token in enumerate(tokens)],
-            "routing_id": 1000 + len(prompt_tokens),
-        }
-        return tinker.types.SampleResponse.model_validate({"sequences": [sequence], "type": "sample"})
+        logprobs = [-((token * 7 + index) % 23 + 1) / 16 for index, token in enumerate(tokens)]
+        routing_id = 1000 + len(prompt_tokens)
+        if hasattr(tinker.types.SampleResponse, "model_validate"):
+            sequence = {
+                "stop_reason": "stop",
+                "tokens": tokens,
+                # Functions of the tokens alone: any mode that samples the same tokens records the same values.
+                "logprobs": logprobs,
+                "routing_id": routing_id,
+            }
+            return tinker.types.SampleResponse.model_validate({"sequences": [sequence], "type": "sample"})
+        seq_obj = tinker.types.SampledSequence(
+            stop_reason="stop",
+            sequence_id=f"parity-{self.calls}",
+            _tokens_list=tokens,
+            _logprobs_list=logprobs,
+        )
+        object.__setattr__(seq_obj, "routing_id", routing_id)
+        return tinker.types.SampleResponse(sequences=[seq_obj])
 
     def sample(self, **kwargs: Any) -> Any:
         raise AssertionError("the gateway samples asynchronously")

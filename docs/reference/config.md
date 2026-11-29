@@ -881,10 +881,22 @@ long, and how each conversation is cut and which of its turns train.
 | Estimator | What it does | Options |
 |---|---|---|
 | `group` | The workflow's own credit, as an estimator: each member's datums centered on its baseline from the group's completed root rewards (the group mean, or with the entry's `leave_one_out_baseline` the leave-one-out mean), value for value. An entry without `credit` gets the same credit from the workflow itself. | none |
+| `maxrl` | Maximum-likelihood RL group credit: centers each completed member's reward on the group baseline (leave-one-out or group mean) and divides by `max(group_mean, min_mean)` when the group's mean reward is strictly positive (leaving advantages unscaled when the mean is non-positive). | [below](#maxrl-options) |
 | `keyed` | Each agent's rows centered on the mean reward of the group's agents that share its key, any of `task`, `policy`, `role` and `depth`: under `[task, role]` the root agents on the roots' mean and the subagents on the subagents'. An agent whose trajectory names spans trains each call of each of its scored spans on that span's reward less its baseline shared equally by its scored spans, and its other calls on nothing. Reads agents: the rollout workers tag each row with its agent. | [below](#keyed-options) |
 | `reverse_kl` | On-policy distillation: a frozen teacher (a `policies:` entry with `trainable: false`) scores every token the student sampled, and each action token's advantage is `-kl_coef * (student logprob - teacher logprob)`, plus `reward_coef` times the row's reward centered on its member's baseline. The teacher must share the student's tokenizer. | [below](#reverse-kl-options) |
 | `running` | Each scored agent's rows centered on running statistics of the groups that settled before it sampled, for groups of one rollout: `clip((reward - baseline) / scale)`, the baseline its stratum's decayed mean (the task's values of the `strata` columns) shrunk toward its parent stratum's, the scale a decayed root mean square, both read as they were at the version the agent sampled at, and a negative reward never above 0. Reads agents. | [below](#running-options) |
 | `roles` | Each role of an entry's agent trees credited by an estimator of its own, `by_role.<role>.credit` with its options, on a view of the group's agents of that role; a role it does not name trains nothing. Per role, an optional reverse KL term to a frozen policy, scored as `reverse_kl` scores, and an optional share of the advantage mass, held by a positive weight from decayed masses that move as groups settle. Reads agents; a run with an entry under it logs its steps' metrics by role. | [below](#roles-options) |
+
+<a id="maxrl-options"></a>
+
+### `maxrl`'s options
+
+`platoon.train.credit.maxrl.MaxRLOptions`: the keys of `credit_options` under `credit: maxrl`.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `min_mean` | float | `0.05` | Floor on the group's positive mean reward denominator, preventing huge scales on tiny partial rewards. |
+| `leave_one_out` | bool \| None | `null` | Whether to use leave-one-out baselines instead of the group mean (None: follow the entry's `leave_one_out_baseline` workflow setting). |
 
 <a id="keyed-options"></a>
 

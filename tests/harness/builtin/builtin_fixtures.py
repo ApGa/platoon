@@ -21,8 +21,6 @@ os.environ.setdefault("HF_HUB_OFFLINE", "1")
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 os.environ.setdefault("OPENREWARD_DISABLE_UPDATE_CHECK", "1")
 
-import tinker  # noqa: E402
-
 from platoon.testing import TOY_MODEL_NAME, toy_renderer, toy_tokenizer  # noqa: E402
 
 # openreward logs every tool call at INFO through structlog.
@@ -47,8 +45,9 @@ class PolicySampler:
         self.calls.append((text, reply))
         tokens = self.tokenizer.encode(reply, add_special_tokens=False)
         tokens += self.tokenizer.encode("<|im_end|>", add_special_tokens=False)
-        sequence = {"stop_reason": "stop", "tokens": tokens, "logprobs": [-0.5] * len(tokens)}
-        return tinker.types.SampleResponse.model_validate({"sequences": [sequence], "type": "sample"})
+        from platoon.testing import sample_response
+
+        return sample_response(tokens, logprob=-0.5)
 
     def sample(self, *, prompt, sampling_params, num_samples):
         raise AssertionError("the gateway samples asynchronously")
