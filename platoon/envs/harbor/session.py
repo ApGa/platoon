@@ -101,6 +101,8 @@ from platoon.envs.service import EnvSetupError, ForkMode, Outcome, ToolResult, T
 from platoon.sandbox import loses_file_owners
 from platoon.sandbox._processes import alive_processes
 from platoon.sandbox.base import CWD_ERROR_EXIT_CODE, ExecResult, Sandbox, SandboxSpec, cwd_error
+from platoon.sandbox.egress import EgressProxy, EnvOverlaySandbox
+from platoon.sandbox.routes import EGRESS
 from platoon.sandbox.stacks import MAIN, ServiceState, Stack
 from platoon.task import Task
 from platoon.utils import scratch
@@ -172,12 +174,14 @@ class SandboxLease:
         init: str | None = None,
         scratch: list[Path] | None = None,
         users: SessionUsers | None = None,
+        egress_proxy: EgressProxy | None = None,
     ) -> None:
         self.sandbox = sandbox
         self.spec = spec
         self.init = init
         self.users = users if users is not None else SessionUsers.alone(sandbox)
         self.scratch = list(scratch or ())
+        self.egress_proxy = egress_proxy
         self.gate = ToolGate(queue_timeout_s=queue_timeout_s)
         self.close_timeout_s = close_timeout_s
         self.inflight: set[asyncio.Task[Any]] = set()
@@ -226,7 +230,11 @@ class SandboxLease:
                 shutil.rmtree(directory, ignore_errors=True)
 
     async def _stop(self) -> None:
-        await self.sandbox.stop()
+        try:
+            await self.sandbox.stop()
+        finally:
+            if self.egress_proxy is not None:
+                await self.egress_proxy.stop()
 
 
 class StackLease(SandboxLease):
@@ -240,12 +248,13 @@ class StackLease(SandboxLease):
         stack: Stack,
         spec: SandboxSpec,
         *,
+        main: Sandbox | None = None,
         logs: list[SidecarLogs] | None = None,
         task_tools: TaskTools | None = None,
         scopes: Mapping[str, NodeScope] | None = None,
         **options: Any,
     ) -> None:
-        super().__init__(stack.main, spec, **options)
+        super().__init__(main or stack.main, spec, **options)
         self.stack = stack
         self.logs = list(logs or ())
         self.task_tools = task_tools
@@ -259,7 +268,11 @@ class StackLease(SandboxLease):
             try:
                 await self.stack.stop()
             finally:
-                await asyncio.gather(*(scope.close() for scope in self.scopes.values()), return_exceptions=True)
+                try:
+                    await asyncio.gather(*(scope.close() for scope in self.scopes.values()), return_exceptions=True)
+                finally:
+                    if self.egress_proxy is not None:
+                        await self.egress_proxy.stop()
 
 
 class TaskTools:
@@ -570,6 +583,8 @@ class HarborSession:
             outcome.metadata["verifier_user"] = "root"
         if self.harbor_task.honored_users:
             outcome.metadata["users"] = dict(self.harbor_task.honored_users)  # None: the image's user, else root
+        if self._lease.egress_proxy is not None:
+            outcome.metadata["egress"] = self._lease.egress_proxy.summary()
         return outcome
 
     async def run_solution(self) -> ExecResult:
@@ -615,18 +630,35 @@ class HarborSession:
             snapshot = await self._lease.gate.run(
                 "exclusive", lambda grant: sandbox.snapshot(), inflight=self._lease.inflight
             )
-            restored = await provider.restore(snapshot, self._lease.spec)
+            copy_proxy: EgressProxy | None = None
+            copy_spec = self._lease.spec
+            if self._lease.egress_proxy is not None:
+                agent_policy = self._service.effective_network_policy(harbor_task, phase="agent")
+                copy_proxy = EgressProxy(agent_policy, phase="agent")
+                await copy_proxy.start_unix()
+                copy_spec = replace(copy_spec, upstreams={**copy_spec.upstreams, EGRESS: copy_proxy.upstream_url})
             try:
-                users = await self._service.restored_users(restored, harbor_task, self._lease.spec)
+                restored = await provider.restore(snapshot, copy_spec)
+            except BaseException:
+                if copy_proxy is not None:
+                    await asyncio.shield(copy_proxy.stop())
+                raise
+            if copy_proxy is not None:
+                restored = EnvOverlaySandbox(restored, route_name=EGRESS, egress_proxy=copy_proxy)
+            try:
+                users = await self._service.restored_users(restored, harbor_task, copy_spec)
             except BaseException:
                 await asyncio.shield(restored.stop())
+                if copy_proxy is not None:
+                    await asyncio.shield(copy_proxy.stop())
                 raise
             lease = SandboxLease(
                 users.root,
-                self._lease.spec,
+                copy_spec,
                 queue_timeout_s=self._lease.gate.queue_timeout_s,
                 close_timeout_s=self._lease.close_timeout_s,
                 users=users,
+                egress_proxy=copy_proxy,
             )
             return HarborSession(self._service, task, harbor_task, lease, rollout_id=self.rollout_id)
         raise ValueError(f"Unknown fork mode {mode!r}")
@@ -679,7 +711,22 @@ class HarborSession:
         await self._run_hooks(users, self.harbor_task.collect)
         stack = self.stack
         agents_network = stack.network if stack is not None else None
+        egress_proxy = self._lease.egress_proxy
+        agent_policy = (
+            self._service.effective_network_policy(self.harbor_task, phase="agent")
+            if egress_proxy is not None
+            else None
+        )
+        verifier_policy = (
+            self._service.effective_network_policy(self.harbor_task, phase="verifier")
+            if egress_proxy is not None
+            else None
+        )
         try:
+            if egress_proxy is not None and verifier_policy is not None:
+                egress_proxy.set_policy(verifier_policy, phase="verifier", close_active=True)
+                if not verifier_policy.is_offline:
+                    await _ensure_routes(sandbox)
             if stack is not None:
                 await stack.set_network(
                     self._service.stack_network(self.harbor_task, self.harbor_task.verifier_network)
@@ -710,6 +757,11 @@ class HarborSession:
             raise
         finally:
             await self._remove_tests(sandbox)
+            if egress_proxy is not None and agent_policy is not None:
+                egress_proxy.set_policy(agent_policy, phase="agent", close_active=True)
+                if not agent_policy.is_offline:
+                    with contextlib.suppress(Exception):
+                        await _ensure_routes(sandbox)
             if stack is not None and agents_network is not None:  # the agents' network again, for shared forks
                 with contextlib.suppress(Exception):
                     await stack.set_network(agents_network)
@@ -933,6 +985,12 @@ class HarborSession:
                 except OSError as exc:
                     return Outcome.infra("verifier_setup", reason=f"cannot upload the tests: {exc}")
             outcome = await self._run_tests(users, env, agents_sandbox=False)
+            verifier_proxy = getattr(unviewed(verifier), "egress_proxy", None)
+            if verifier_proxy is not None:
+                summary = verifier_proxy.summary()
+                outcome.metadata["verifier_egress"] = summary
+                if self._lease.egress_proxy is None:
+                    outcome.metadata["egress"] = summary
             outcome.metadata["artifacts"] = sorted(artifact.target(spec.workdir) for artifact in collected)
             if skipped:
                 outcome.metadata["artifacts_skipped"] = dict(sorted(skipped.items())[:_MAX_SKIPPED_REPORTED])
@@ -1183,3 +1241,9 @@ def _in_background(coroutine: Awaitable[Any]) -> asyncio.Task[Any]:
 def _log_failure(task: asyncio.Task[Any]) -> None:
     if not task.cancelled() and task.exception() is not None:
         logger.warning("Stopping a Harbor sandbox failed", exc_info=task.exception())
+
+
+async def _ensure_routes(sandbox: Sandbox) -> None:
+    ensure = getattr(sandbox, "ensure_routes", None)
+    if callable(ensure):
+        await ensure()

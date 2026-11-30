@@ -61,7 +61,12 @@ class GvisorProvider(HpcProvider):
     executables = ("runsc",)
 
     def __init__(self, **options: Any) -> None:
-        super().__init__(**gvisor_options(options))
+        translated = gvisor_options(options)
+        # Allow network="none" sandboxes to connect to bind-mounted host Unix sockets (gateway and egress routes)
+        # unless the caller explicitly configures host_uds.
+        if "host_uds" not in translated:
+            translated["host_uds"] = "open"
+        super().__init__(**translated)
 
     @classmethod
     def network_none_refusal(cls, options: Mapping[str, Any]) -> str | None:

@@ -9,7 +9,7 @@ https://raw.githubusercontent.com/thinking-machines-lab/tinker-cookbook/refs/hea
 
 import logging
 import math
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Callable
 
@@ -474,6 +474,7 @@ def trajectory_to_data(
     trajectory_reward: float = 0.0,
     traj_depth: int | None = None,
     filter_message_actions: bool = False,
+    extra_error_completion_ids: Iterable[str] = (),
 ) -> TrajectoryDataResult:
     """Convert a trajectory to training data, merging sequences when possible.
 
@@ -491,6 +492,8 @@ def trajectory_to_data(
             sampled, is in the result's ``own_versions``.
         filter_errors: Whether to mark erroneous completion tokens for deferred filtering.
         filter_message_actions: Exclude agent-message tokens from policy loss while retaining context.
+        extra_error_completion_ids: Additional completion IDs (e.g. from ``web_guard``) to mark for deferred
+            error filtering.
         trajectory_reward: Retained for call-site compatibility. Error
             filtering is deferred until centered advantages are available.
 
@@ -500,14 +503,16 @@ def trajectory_to_data(
     data: list[tinker.Datum] = []
     own_versions: list[int] = []  # each datum's own policy version
     datum_calls: list[tuple[tuple[str, int, int], ...]] = []  # each datum's model calls
-    accumulator = SequenceAccumulator(error_action_mask=[] if filter_errors else None)
+    extra_errors = set(extra_error_completion_ids)
+    use_error_mask = filter_errors or bool(extra_errors)
+    accumulator = SequenceAccumulator(error_action_mask=[] if use_error_mask else None)
     count_found = 0
     total_input_tokens = 0
     total_output_tokens = 0
     seen_completion_ids: set[str] = set()
     deferred_error_completion_ids = (
         detected_error_completion_ids(trajectory.get("steps", ())) if filter_errors else set()
-    )
+    ) | extra_errors
     message_completion_ids = (
         detected_message_completion_ids(trajectory.get("steps", ())) if filter_message_actions else set()
     )
@@ -703,11 +708,25 @@ def get_train_data_for_trajectory_collection(
     # Recursive reward processors may depend on child outcomes attached to the
     # complete tree, and reward/stat records must not depend on which child
     # datums happen to survive the Bernoulli draw.
-    processed_trajectories: list[tuple[str, dict, float, dict[str, float], bool, int, bool]] = []
+    from platoon.guards.web_guard import evaluate_web_guard
+    from platoon.train.components import EnvironmentRoute
+
+    processed_trajectories: list[tuple[str, dict, float, dict[str, float], bool, int, bool, frozenset[str]]] = []
     for trajectory_id, trajectory in trajectories.items():
         if _exclude_from_training(trajectory):
             continue
         trajectory_reward, rewards_dict = reward_processor(trajectory)
+        guard_error_ids: frozenset[str] = frozenset()
+        route = EnvironmentRoute.of_trajectory(trajectory)
+        if route is not None and route.web_guard is not None:
+            verdict = evaluate_web_guard(trajectory, route.web_guard, reward_before=trajectory_reward)
+            if verdict is not None:
+                rewards_dict = dict(rewards_dict)
+                rewards_dict["web_guard/flagged"] = 1.0 if verdict.flagged else 0.0
+                if verdict.zero_reward:
+                    trajectory_reward = 0.0
+                if verdict.mask_completions:
+                    guard_error_ids = verdict.offending_completion_ids
         is_root = trajectory_id == root_trajectory_id
         depth = depth_map.get(trajectory_id, 0)
         # Roots are mandatory policy data. The source marker is child-only,
@@ -716,7 +735,16 @@ def get_train_data_for_trajectory_collection(
             not is_root and _exclude_from_policy_training(trajectory)
         )
         processed_trajectories.append(
-            (trajectory_id, trajectory, trajectory_reward, rewards_dict, is_root, depth, policy_ineligible)
+            (
+                trajectory_id,
+                trajectory,
+                trajectory_reward,
+                rewards_dict,
+                is_root,
+                depth,
+                policy_ineligible,
+                guard_error_ids,
+            )
         )
 
     if processed_trajectories:
@@ -732,6 +760,7 @@ def get_train_data_for_trajectory_collection(
         is_root,
         depth,
         policy_ineligible,
+        guard_error_ids,
     ) in processed_trajectories:
         policy, version = None, checkpoint_version
         if policies is not None:
@@ -751,6 +780,7 @@ def get_train_data_for_trajectory_collection(
             filter_message_actions=filter_message_actions,
             trajectory_reward=trajectory_reward,
             traj_depth=depth if include_traj_depth else None,
+            extra_error_completion_ids=guard_error_ids,
         )
 
         if policy_ineligible:

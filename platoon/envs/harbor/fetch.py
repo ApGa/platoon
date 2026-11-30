@@ -1390,6 +1390,13 @@ def _inspect(
     }
     if verifier_environment is not None and verifier_environment.get("network_mode"):
         flags["verifier_network"] = verifier_environment["network_mode"]
+    allowed_count = sum(
+        len(table.get("allowed_hosts") or ())
+        for table in (environment, agent, verifier, verifier_environment or {})
+        if isinstance(table.get("allowed_hosts"), list)
+    )
+    if allowed_count:
+        flags["allowed_hosts"] = allowed_count
     if unread := unread_compose_files(task_dir):
         flags["unread_compose"] = unread
     image = _image_plan(task_dir, environment, "environment")

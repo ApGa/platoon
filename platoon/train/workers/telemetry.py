@@ -56,20 +56,30 @@ _REPORTS: dict[str, int] = {}
 
 
 def local_telemetry() -> dict[str, float]:
-    """This process's counters from every ``rollout_worker.telemetry`` hook.
+    """This process's counters from every ``rollout_worker.telemetry`` hook plus built-in guards.
 
-    Empty when no extension registered one.  Never raises: a failing hook
+    Empty when no extension registered one and no built-in guard ran.  Never raises: a failing hook
     contributes nothing, because this runs inline in the train loop's stats
     path and in a dying worker's diagnostics.
     """
 
     counters: dict[str, float] = {}
+    try:
+        from platoon.guards.web_guard import web_guard_telemetry
+
+        counters.update(web_guard_telemetry())
+    except Exception:
+        logger.debug("web_guard_telemetry failed", exc_info=True)
     for snapshot in hooks("rollout_worker.telemetry"):
         try:
             counters.update({key: float(value) for key, value in snapshot().items()})
         except Exception:
             logger.debug("rollout_worker.telemetry hook %r failed", snapshot, exc_info=True)
     return counters
+
+
+def _is_forwarded_key(key: str) -> bool:
+    return key in CUMULATIVE_KEYS or key.startswith("web_guard/")
 
 
 def record_worker_cell_guard(scope: str, counters) -> None:
@@ -83,11 +93,11 @@ def record_worker_cell_guard(scope: str, counters) -> None:
         return
     try:
         contributed = {}
-        for key in CUMULATIVE_KEYS:
-            if key not in counters:
+        for key, raw in counters.items():
+            if not _is_forwarded_key(key):
                 continue
             try:
-                contributed[key] = float(counters[key])
+                contributed[key] = float(raw)
             except (TypeError, ValueError):
                 continue
         if not contributed:
@@ -114,6 +124,9 @@ def worker_cell_guard_stats(scope: str, *, reset: bool = True) -> dict[str, floa
         if not reports:
             return {}
         stats = {key: totals.get(key, 0.0) for key in CUMULATIVE_KEYS}
+        for key, value in totals.items():
+            if key not in stats:
+                stats[key] = value
         stats["ptc_worker_reports"] = float(reports)
         return stats
     except Exception:  # pragma: no cover
