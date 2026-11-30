@@ -2320,7 +2320,7 @@ Each step prints its metrics and logs them to W&B. Start with these:
 | `rollout_client/start_limit/releases/<cause>` | Mostly `first_call` | Many `end` or `timer`: the rollouts make no model call through platoon's gateway, or fail before one, so the limit bounds whole rollouts: turn it off for this workload, or fix the failures |
 | `rollout_client/cpu_saturation` | Below 1 | The client machine is out of CPU: use fewer concurrent rollouts or a bigger node |
 | `rollout_client/agent_step_tool_fraction` | Depends on the environment | Most of each step is spent in tools and the environment, not the model |
-| `web_guard/checked`, `web_guard/flagged`, `web_guard/zeroed`, `web_guard/masked` | `flagged` near 0 | Trajectories checked and flagged by declarative `environments[].web_guard` ([Network policies and filtered egress](sandboxes-and-harbor.md#network-policies-and-filtered-egress)), with per-rule breakdown under `web_guard/rule/<name>` |
+| `web_guard/checked`, `web_guard/flagged`, `web_guard/flagged_<kind>` | `flagged` near 0 | Trajectories checked and flagged by declarative `environments[].web_guard` ([Network policies and filtered egress](sandboxes-and-harbor.md#network-policies-and-filtered-egress)), with per-rule breakdown under `web_guard/flagged_<kind>` (e.g. `egress`, `host`, `reward-tamper`, `code-fetch`, `infra`) |
 
 A step's `batch/*` metrics, each label's `batch/<column>/<label>/*` included, cover the groups the step trained on,
 leaving out groups dropped as stale (`max_staleness`), which `stale_groups` counts. A step's rollout and credit metrics

@@ -13,16 +13,17 @@ release, require a range such as `platoon[tinker,ors]>=0.6,<0.7`.
   `"allowlist"`) and `allowed_hosts` across `[environment]`, `[agent]`, `[verifier]`, and `[verifier.environment]`
   (with `[agent]` and `[verifier]` overriding `[environment]`, and `[verifier.environment]` inheriting `[verifier]`).
   Environment configs can set `service_kwargs.network_policy` to `"task"`, `"none"`, or a structured mapping
-  (`{mode, allowed_hosts, blocked_hosts, blocked_hosts_files, phases}`). When filtered egress is active (`allowlist`,
-  or `public` with any `blocked_hosts` / `blocked_hosts_files`), Platoon runs sandboxes with `network="none"` and
-  routes outbound HTTP/HTTPS through a host-side rootless async `EgressProxy` (`platoon.sandbox.egress`) over
+  (`{mode, allowed_hosts, extra_allowed_hosts, agent_extra_allowed_hosts, verifier_extra_allowed_hosts, blocked_hosts,
+  blocked_hosts_files, allow_non_global}`). When filtered egress is active (`allowlist`, or `public` with any
+  `blocked_hosts` / `blocked_hosts_files`), Platoon runs sandboxes with `network="none"` and routes outbound
+  HTTP/HTTPS through a host-side rootless async `EgressProxy` (`platoon.sandbox.egress`) over
   `SandboxSpec.upstreams["egress"]` with TLS ClientHello SNI verification, SSRF/loopback/private-IP blocking,
   default-deny wildcard/exact host matching, and live phase switching between agent and verifier phases;
   `GvisorProvider` defaults `host_uds="open"` so `network="none"` gVisor sandboxes can reach the gateway and egress
   Unix sockets. As defense-in-depth, `environments[].web_guard` (`platoon.guards.web_guard`) declaratively checks
   runtime egress denials and agent tool-call actions (never chain-of-thought text) for blocked hosts, reward tampering,
   code/repo fetching, infrastructure endpoints, dataset/task sources, and custom regex patterns, enforcing
-  `mode: zero_and_mask | zero | mask | log` (with deferred error-completion masking) and forwarding `web_guard/*`
+  `enforcement: zero_and_mask | zero | mask | log` (with deferred error-completion masking) and forwarding `web_guard/*`
   telemetry from rollout workers ([Network policies and filtered egress](docs/how-to/sandboxes-and-harbor.md#network-policies-and-filtered-egress)).
 
 - **gVisor sandbox provider (`provider: gvisor`) and gVisor pod services on Singularity/enroot.** Added

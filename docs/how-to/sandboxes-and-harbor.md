@@ -230,7 +230,7 @@ configs](configs.md#2-build-on-it-with-extends)):
 | `close_timeout_s` | 30 | How long closing waits for calls in flight before it stops the sandbox |
 | `max_artifact_bytes` | 1 GiB | The largest artifact a separate verifier receives; a larger one is left out, and the tests decide what its absence means |
 | `sandbox_start_budget_s` | 600 | What a rollout's deadline allows each sandbox start, the task's and a separate verifier's ([Run it](#4-run-it)) |
-| `stacks`, `network_policy`, `on_sidecar_down` | `auto`, `task`, `invalid` | *Since 0.5.0.* Whether and how multi-container tasks run, the network policy (`task`, `none`, or a structured `{mode, allowed_hosts, blocked_hosts, blocked_hosts_files, phases}` mapping: [Network policies and filtered egress](#network-policies-and-filtered-egress)), and what a sidecar that is down at grading makes the outcome ([Multi-container tasks](#multi-container-tasks)) |
+| `stacks`, `network_policy`, `on_sidecar_down` | `auto`, `task`, `invalid` | *Since 0.5.0.* Whether and how multi-container tasks run, the network policy (`task`, `none`, or a structured `{mode, allowed_hosts, extra_allowed_hosts, agent_extra_allowed_hosts, verifier_extra_allowed_hosts, blocked_hosts, blocked_hosts_files, allow_non_global}` mapping: [Network policies and filtered egress](#network-policies-and-filtered-egress)), and what a sidecar that is down at grading makes the outcome ([Multi-container tasks](#multi-container-tasks)) |
 | `node_services` | none | *Since 0.5.0.* The services the node runs once for every rollout, by name, which a dataset's overlay names for the compose services they serve (`external`); `platoon train` and `platoon eval` start them before the first rollout ([Node services](#node-services)) |
 
 Values like `${HF_TOKEN}` or `${REGION:-us}` in a task's `env` tables are read from the host: `[environment] env`
@@ -338,14 +338,13 @@ environments:
     service_kwargs:
       dataset: hf://example/tasks@<rev>
       network_policy:
-        mode: public                     # or "allowlist", "no-network", "task"
+        mode: task                       # "task", "none", "public", or "allowlist"
         blocked_hosts: ["huggingface.co"]
         blocked_hosts_files:
           - ./blocked-hosts.txt          # relative to the config file
-        phases:
-          verifier: {mode: no-network}   # optional per-phase override (agent, verifier, environment)
+        verifier_extra_allowed_hosts: [] # optional phase-specific allowlist additions
     web_guard:
-      mode: zero_and_mask                # zero_and_mask | zero | mask | log
+      enforcement: zero_and_mask         # zero_and_mask | zero | mask | log
       blocked_hosts_files:
         - ./blocked-hosts.txt
       sources_files:
@@ -1022,7 +1021,7 @@ restore brings back `main`'s files, not its services.
 | Option | Default | Meaning |
 |---|---|---|
 | `stacks` | `auto` | `auto` runs a stack on a provider that runs stacks, and refuses it elsewhere; `refuse` refuses every stack; `host_network` runs every stack on the host-network fallback, each service a single sandbox of the provider on the node's network ([below](#stacks-on-the-host-network)) |
-| `network_policy` | `task` | `task` gives each phase the network the task asks for (`network_mode` and `allowed_hosts` on `[environment]`, `[agent]`, `[verifier]`, and `[verifier.environment]`); `none` gives every sandbox and stack none, in every phase; a structured mapping (`{mode, allowed_hosts, blocked_hosts, blocked_hosts_files, phases}`) enforces host allowlists/blocklists through the host-side rootless `EgressProxy` ([Network policies and filtered egress](#network-policies-and-filtered-egress)) |
+| `network_policy` | `task` | `task` gives each phase the network the task asks for (`network_mode` and `allowed_hosts` on `[environment]`, `[agent]`, `[verifier]`, and `[verifier.environment]`); `none` gives every sandbox and stack none, in every phase; a structured mapping (`{mode, allowed_hosts, extra_allowed_hosts, agent_extra_allowed_hosts, verifier_extra_allowed_hosts, blocked_hosts, blocked_hosts_files, allow_non_global}`) enforces host allowlists/blocklists through the host-side rootless `EgressProxy` ([Network policies and filtered egress](#network-policies-and-filtered-egress)) |
 | `on_sidecar_down` | `invalid` | What a sidecar that is down at grading makes the outcome: `invalid` (`sidecar_unhealthy`), or `grade`, which runs the tests anyway |
 | `node_services` | none | The services a node runs once for every rollout on it, which serve the compose services a dataset's overlays mark `external` ([below](#node-services)) |
 
