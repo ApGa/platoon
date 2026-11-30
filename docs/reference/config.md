@@ -191,6 +191,7 @@ entry's `package` registers.
 | `harness_options` | dict[str, Any] | `{}` | The harness's options: a function harness reads them as `ctx.options`; a TOML spec checks them against its `[options]` table and renders them into its launch (`platoon harness show NAME` lists them). |
 | `eval_overrides` | [EvalOverrides](#evaloverrides) | `EvalOverrides()` | What evaluation rollouts change (every split but `train`): `{harness_options: {...}, program_options: {...}}`, merged over the entry's own, key by key, and `workflow_config`, laid over the evaluation's settings. |
 | `agents` | [AgentTreeConfig](#agenttreeconfig) | `AgentTreeConfig()` | How the function harness's subagents run. |
+| `web_guard` | dict[str, Any] \| None | `null` | Declarative trajectory safety guard (`platoon.guards.web_guard.WebGuardConfig`): checks runtime egress proxy denials and agent tool calls for blocked hosts, reward tampering, code/repo fetching, or custom patterns. |
 
 <a id="checkpointconfig"></a>
 

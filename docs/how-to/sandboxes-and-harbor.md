@@ -203,8 +203,8 @@ environments:
 
 `service_kwargs` are the options of the Harbor service (`platoon/envs/harbor/service.py`). The ones that name files
 platoon reads, `dataset`, `registry`, `adapter.repo`, `dataset_dir`, `task_dirs`, `splits`, `lock`, `tasks`,
-`overlays` and `mounts[].source`, are relative to the config file that names them, so `./tasks` is the `tasks`
-directory beside the config, wherever platoon runs from ([Write and override
+`overlays`, `mounts[].source`, and `network_policy.blocked_hosts_files`, are relative to the config file that names
+them, so `./tasks` is the `tasks` directory beside the config, wherever platoon runs from ([Write and override
 configs](configs.md#2-build-on-it-with-extends)):
 
 | Option | Default | Meaning |
@@ -230,7 +230,7 @@ configs](configs.md#2-build-on-it-with-extends)):
 | `close_timeout_s` | 30 | How long closing waits for calls in flight before it stops the sandbox |
 | `max_artifact_bytes` | 1 GiB | The largest artifact a separate verifier receives; a larger one is left out, and the tests decide what its absence means |
 | `sandbox_start_budget_s` | 600 | What a rollout's deadline allows each sandbox start, the task's and a separate verifier's ([Run it](#4-run-it)) |
-| `stacks`, `network_policy`, `on_sidecar_down` | `auto`, `task`, `invalid` | *Since 0.5.0.* Whether and how multi-container tasks run, the network of every sandbox, and what a sidecar that is down at grading makes the outcome ([Multi-container tasks](#multi-container-tasks)) |
+| `stacks`, `network_policy`, `on_sidecar_down` | `auto`, `task`, `invalid` | *Since 0.5.0.* Whether and how multi-container tasks run, the network policy (`task`, `none`, or a structured `{mode, allowed_hosts, blocked_hosts, blocked_hosts_files, phases}` mapping: [Network policies and filtered egress](#network-policies-and-filtered-egress)), and what a sidecar that is down at grading makes the outcome ([Multi-container tasks](#multi-container-tasks)) |
 | `node_services` | none | *Since 0.5.0.* The services the node runs once for every rollout, by name, which a dataset's overlay names for the compose services they serve (`external`); `platoon train` and `platoon eval` start them before the first rollout ([Node services](#node-services)) |
 
 Values like `${HF_TOKEN}` or `${REGION:-us}` in a task's `env` tables are read from the host: `[environment] env`
@@ -319,6 +319,64 @@ environment runs a rollout function of its own (`rollout`, `eval_rollout`) or ru
 episode program of its own (a `program` other than `single` and `gym`, which may run more after the root agent,
 such as judges), whose limits platoon cannot know, a worker's deadline is `worker_unbounded_rollout_budget_seconds`
 (a day), and an evaluation slot's is 900 s plus what the task needs beyond the harness.
+
+### Network policies and filtered egress
+
+Harbor tasks can declare `network_mode` (`"no-network"`, `"public"`, or `"allowlist"`) and `allowed_hosts` in
+`[environment]`, `[agent]`, `[verifier]`, and `[verifier.environment]` (`[agent]` and `[verifier]` override
+`[environment]`; `[verifier.environment]` inherits `[verifier]`). In your config, `service_kwargs.network_policy`
+can be:
+
+- `"task"` (default): honor each task's declared `network_mode` and `allowed_hosts` per phase.
+- `"none"`: isolate every sandbox and stack (`network_mode = "no-network"`) in every phase.
+- A structured mapping (`NetworkPolicyOverride`):
+
+```yaml
+environments:
+  - name: science-open
+    service: harbor
+    service_kwargs:
+      dataset: hf://example/tasks@<rev>
+      network_policy:
+        mode: public                     # or "allowlist", "no-network", "task"
+        blocked_hosts: ["huggingface.co"]
+        blocked_hosts_files:
+          - ./blocked-hosts.txt          # relative to the config file
+        phases:
+          verifier: {mode: no-network}   # optional per-phase override (agent, verifier, environment)
+    web_guard:
+      mode: zero_and_mask                # zero_and_mask | zero | mask | log
+      blocked_hosts_files:
+        - ./blocked-hosts.txt
+      sources_files:
+        - ./sources.json
+      infra_ports: [10613, 6379]
+```
+
+Whenever a phase requires filtered egress (`mode: allowlist`, or `mode: public` with any `blocked_hosts` /
+`blocked_hosts_files`), Platoon starts the sandbox with `network="none"` and attaches a rootless host-side
+`EgressProxy` (`platoon.sandbox.egress`) over `SandboxSpec.upstreams["egress"]` (`HTTP_PROXY` / `HTTPS_PROXY` routed
+through an internal localhost forwarder to a read-only bind-mounted Unix socket). The proxy enforces:
+
+- **Exact and wildcard host matching** (`example.com`, `*.example.com`, `.example.com`) with blocklist precedence.
+- **TLS ClientHello SNI verification** on `CONNECT` tunnels so an agent cannot connect to an allowed hostname while
+  sending a different SNI (or raw IP/non-TLS tunnel).
+- **SSRF protection**: resolves hostnames on the host and blocks loopback, private, link-local, multicast, and
+  reserved IP ranges before dialing.
+- **Live phase switching**: updates the active policy on the shared proxy between agent and verifier phases when
+  grading runs inside the same sandbox, and records allowed/denied counts plus denied hosts in
+  `outcome.metadata["egress"]` (and `verifier_egress`).
+
+On `gvisor`, `GvisorProvider` defaults `host_uds="open"` so `network="none"` sandboxes can connect to both the
+gateway and egress Unix sockets without opening host networking.
+
+As defense-in-depth alongside runtime egress filtering, `environments[].web_guard` (`platoon.guards.web_guard`)
+inspects runtime egress denials and agent actions (tool-call arguments and CodeAct payloads, never chain-of-thought
+reasoning text) for blocked hosts, reward tampering (`/logs/verifier`, `reward.txt`, `reward.json`), code/repo
+fetching, infrastructure endpoints/ports, dataset or task source identifiers, and custom regex patterns. In
+`zero_and_mask` mode (the default when `web_guard` is configured), flagged trajectories receive reward `0.0` and have
+their completion tokens masked out of gradients via deferred error filtering; `zero`, `mask`, and `log` modes apply
+reward zeroing only, token masking only, or audit logging/telemetry (`web_guard/*`) only.
 
 ## Prepare a config, once per site
 
@@ -964,7 +1022,7 @@ restore brings back `main`'s files, not its services.
 | Option | Default | Meaning |
 |---|---|---|
 | `stacks` | `auto` | `auto` runs a stack on a provider that runs stacks, and refuses it elsewhere; `refuse` refuses every stack; `host_network` runs every stack on the host-network fallback, each service a single sandbox of the provider on the node's network ([below](#stacks-on-the-host-network)) |
-| `network_policy` | `task` | `task` gives each phase the network the task asks for (`network_mode`, `[agent]`'s and `[verifier]`'s); `none` gives every sandbox and stack none, in every phase, for datasets whose answers the web holds (a provider that cannot run a sandbox without a network refuses the tasks then) |
+| `network_policy` | `task` | `task` gives each phase the network the task asks for (`network_mode` and `allowed_hosts` on `[environment]`, `[agent]`, `[verifier]`, and `[verifier.environment]`); `none` gives every sandbox and stack none, in every phase; a structured mapping (`{mode, allowed_hosts, blocked_hosts, blocked_hosts_files, phases}`) enforces host allowlists/blocklists through the host-side rootless `EgressProxy` ([Network policies and filtered egress](#network-policies-and-filtered-egress)) |
 | `on_sidecar_down` | `invalid` | What a sidecar that is down at grading makes the outcome: `invalid` (`sidecar_unhealthy`), or `grade`, which runs the tests anyway |
 | `node_services` | none | The services a node runs once for every rollout on it, which serve the compose services a dataset's overlays mark `external` ([below](#node-services)) |
 
@@ -2178,8 +2236,9 @@ environment/docker-compose.yaml makes the environment a multi-container stack (s
 provider runs no multi-container stacks; the task is refused, never started without them
 ```
 
-Some task settings are read but not enforced: an allowlist network runs with the host network, and `storage_mb`
-is ignored. `environment/Dockerfile` is built only through an image map ([Build task images](#build-task-images));
+Some task settings are read but not enforced: `storage_mb` is ignored (`network_mode = "allowlist"` and
+`allowed_hosts` are enforced through the host-side `EgressProxy`, see
+[Network policies and filtered egress](#network-policies-and-filtered-egress)). `environment/Dockerfile` is built only through an image map ([Build task images](#build-task-images));
 without one, a task runs its `docker_image` or `default_image`. A `docker_image` that is a `.sif` or `.sqsh` file, or
 an absolute path, is used as written; any other reference without a scheme gets `docker://`.
 
