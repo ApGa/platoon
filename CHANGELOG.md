@@ -11,6 +11,8 @@ release, require a range such as `platoon[tinker,ors]>=0.6,<0.7`.
 - **gVisor sandbox provider (`provider: gvisor`) and gVisor pod services on Singularity/enroot.** Added
   `platoon.sandbox.gvisor.GvisorProvider` adapting `hpc_sandbox.GvisorProvider` (rootless `runsc`, full root
   capabilities inside the Sentry without `--fakeroot` or subordinate ids, built-in `--overlay2`, and `network: none`).
+  `platoon prepare` and `platoon harbor images build` also select the SIF image builder (`oci` / `def`) for SIF-backed
+  `gvisor` entries while keeping `enroot` / `oci` image backends registry-pulled.
   Setting `gvisor: true` (or a mapping of gVisor options) in `singularity` or `enroot` `provider_options` also enables
   the `privileged` capability and routes `privileged: true` / `cap_add` stack sidecars to `runtime="gvisor"` inside the
   pod.

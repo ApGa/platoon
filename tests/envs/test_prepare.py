@@ -1261,3 +1261,31 @@ async def test_a_sidecar_that_builds_its_image_runs_once_prepare_recorded_it(
         assert (outcome.status, outcome.reward) == ("scored", 1.0)
     finally:
         await session.close()
+
+
+def test_prepare_builds_sif_images_for_gvisor_and_skips_enroot_backend(
+    fake_hub: FakeHub, site, tmp_path: Path  # noqa: F811
+):
+    """SIF-backed gvisor builds local SIF images into images/gvisor.json; enroot-backed gvisor stays registry-pulled."""
+
+    expected_builder = builders.provider_builder("gvisor")
+    assert expected_builder in ("oci", "def")
+    config = _config(tmp_path, provider="gvisor")
+    steps, lines, code = _run(config)
+    assert code == 0 and [(step.step, step.status) for step in steps] == [
+        ("dataset", "done"),
+        ("images", "done"),
+        ("toolchain agent-1.0", "done"),
+    ]
+    default = tmp_path / "site" / "harbor" / "images" / "gvisor.json"
+    assert [builder for _, builder in site["builds"]] == [expected_builder, expected_builder]
+    assert f"built 2 with the {expected_builder} builder into the image map {default}" in lines[-3]
+
+    # When gvisor uses the enroot image backend, prepare treats it as registry-pulled (no local SIF builder).
+    default.unlink()
+    enroot_cfg = _config(tmp_path / "enroot-case", provider="gvisor", provider_options={"images": "enroot"})
+    steps_enroot, _, code_enroot = _run(enroot_cfg)
+    images_step = next(step for step in steps_enroot if step.step == "images")
+    assert code_enroot == 1 and images_step.status == "failed"
+    assert "pulls its images from a registry" in images_step.detail
+

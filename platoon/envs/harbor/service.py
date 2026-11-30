@@ -402,6 +402,12 @@ class HarborEnvironmentService:
         return self._provider_name()
 
     @property
+    def provider_options(self) -> dict[str, Any]:
+        """A copy of the entry's ``provider_options`` mapping."""
+
+        return dict(self._provider_options)
+
+    @property
     def task_images(self) -> TaskImages:
         """The images its sessions run: a fetched dataset's default image map, and each task's build plan."""
 
