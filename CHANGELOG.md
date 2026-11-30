@@ -32,6 +32,17 @@ release, require a range such as `platoon[tinker,ors]>=0.6,<0.7`.
   the `privileged` capability and routes `privileged: true` / `cap_add` stack sidecars to `runtime="gvisor"` inside the
   pod.
 
+- **Tinker SDK `>=0.40.1` / `tinker-cookbook >=0.7.1`, `tml_v0` (Inkling) support, `credit: maxrl`,
+  `loss_fn: score_centering` + TIS, `stop_on_truncation`, and Harbor/ReAct options.** Upgraded Tinker SDK and
+  `tinker-cookbook` compatibility (clean handle-less R3 `routing_replay` without monkey-patching `SampleResponse`,
+  `bool`→`int64` `TensorData` encoding, and `ParseTermination` / `tml_v0` renderer support). Added built-in
+  `credit: maxrl` (`platoon.train.credit.maxrl`) for maximum-likelihood RL credit assignment on binary-reward
+  environments, native `loss_fn: score_centering` with optional truncated importance sampling (`score_centering_is: tis`,
+  `tis_clip`) and `score_centering/*` diagnostics, `rollout_config.stop_on_truncation` (default `True`: immediately
+  stops truncated rollouts cleanly with reward `0.0` instead of nudging the harness), `environments[].harness_timeout_s`
+  plus Harbor `service_kwargs.agent_timeout_s` and `service_kwargs.prompt_filter`, and `platoon-react` context
+  compaction and strict tool-call options.
+
 - **Episode programs take options (RFC 0016): `@pt.program(name, options=..., check=...)` and
   `environments[].program_options`.** A program had nowhere to put its settings but `rollout_config.extra`, which
   nothing checks: a misspelled key there loaded, and the program read its default. Now a program declares the schema of

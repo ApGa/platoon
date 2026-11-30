@@ -10,10 +10,12 @@ worker converts into training data.
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, cast
 
 import tinker
@@ -296,23 +298,42 @@ def _build_renderer(
     model_name: str, renderer_name: str, renderer_kwargs: dict[str, Any] | None
 ) -> tuple[Tokenizer, Renderer]:
     tokenizer = get_tokenizer(model_name)
+    # Local Inkling checkpoints (e.g. /path/to/Inkling-2-Mini) won't match cookbook's
+    # "thinkingmachines/Inkling*" prefix; resolve the TML tokenizer when tml_v0 is requested.
+    if renderer_name == "tml_v0" and not hasattr(tokenizer, "tml_tokenizer"):
+        basename = Path(model_name.split(":", 1)[0]).name
+        if basename.startswith("Inkling"):
+            tokenizer = get_tokenizer(f"thinkingmachines/{basename}")
+
     image_processor = None
-    try:
-        processor = AutoProcessor.from_pretrained(model_name, trust_remote_code=True)
-    except Exception as e:
-        logger.debug("Could not load AutoProcessor for %s: %s", model_name, e)
-    else:
-        processor_tokenizer = getattr(processor, "tokenizer", None)
-        if processor_tokenizer is not None:
-            tokenizer = processor_tokenizer
-        image_processor = getattr(processor, "image_processor", None)
+    if not hasattr(tokenizer, "tml_tokenizer"):
+        try:
+            processor = AutoProcessor.from_pretrained(model_name, trust_remote_code=True)
+        except Exception as e:
+            logger.debug("Could not load AutoProcessor for %s: %s", model_name, e)
+        else:
+            processor_tokenizer = getattr(processor, "tokenizer", None)
+            if processor_tokenizer is not None:
+                tokenizer = processor_tokenizer
+            image_processor = getattr(processor, "image_processor", None)
 
     register_platoon_renderers()  # idempotent; makes qwen3_6_preserve_thinking resolvable by get_renderer
     renderer = get_renderer(renderer_name, tokenizer, image_processor=image_processor, model_name=model_name)
+    build_prompt_params = frozenset(inspect.signature(renderer.build_generation_prompt).parameters)
+    default_render_kwargs: dict[str, Any] = {}
     for key, value in (renderer_kwargs or {}).items():
-        if not hasattr(renderer, key):
+        if hasattr(renderer, key):
+            setattr(renderer, key, value)
+        elif key in build_prompt_params and key not in ("messages", "role", "prefill"):
+            default_render_kwargs[key] = value
+            if key == "effort":
+                validator = getattr(renderer, "_renderer_for_effort", None)
+                if callable(validator):
+                    validator(float(value))  # validate effort eagerly at startup
+        else:
             raise ValueError(f"Renderer '{renderer_name}' does not support renderer_kwargs['{key}']")
-        setattr(renderer, key, value)
+    if default_render_kwargs:
+        setattr(renderer, "_platoon_default_render_kwargs", default_render_kwargs)
     tool_call_parsing(renderer)
     return tokenizer, renderer
 

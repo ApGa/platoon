@@ -113,10 +113,9 @@ def hf_ids(tokenizer, messages, tools=None, **kwargs):
 
 
 def make_response(tokens: list[int], *, stop_reason: str = "stop", routing_id: int | None = None):
-    seq: dict[str, Any] = {"stop_reason": stop_reason, "tokens": tokens, "logprobs": [-0.5] * len(tokens)}
-    if routing_id is not None:
-        seq["routing_id"] = routing_id
-    return tinker.types.SampleResponse.model_validate({"sequences": [seq], "type": "sample"})
+    from platoon.testing import sample_response
+
+    return sample_response(tokens, stop_reason=stop_reason, routing_id=routing_id, logprob=-0.5)
 
 
 class FakeSamplingClient:
@@ -212,6 +211,15 @@ def im_end(tokenizer):
 
 
 def test_sample_response_extra_allow_keeps_routing_id():
+    if not core.tinker_uses_legacy_sample_response():
+        # Modern protobuf Tinker SDKs use frozen dataclass SampleResponse/SampledSequence;
+        # the legacy Pydantic extra='allow' patch is a no-op and R3 falls back to server-side token matching.
+        before = tinker.types.SampleResponse
+        core.patch_tinker_sample_response_extra_allow()
+        assert tinker.types.SampleResponse is before
+        plain = make_response([3], stop_reason="length")
+        assert routing_id_of(plain) is None
+        return
     response = tinker.types.SampleResponse.model_validate(
         {
             "sequences": [{"stop_reason": "stop", "tokens": [1, 2], "logprobs": [0.0, -1.0], "routing_id": 4242}],
@@ -239,8 +247,12 @@ def test_patch_is_idempotent_and_refuses_subprocess_sampling(monkeypatch):
     core.patch_tinker_sample_response_extra_allow()
     assert tinker.types.SampleResponse is before
     monkeypatch.setenv("TINKER_SUBPROCESS_SAMPLING", "1")
-    with pytest.raises(AssertionError, match="TINKER_SUBPROCESS_SAMPLING"):
+    if core.tinker_uses_legacy_sample_response():
+        with pytest.raises(AssertionError, match="TINKER_SUBPROCESS_SAMPLING"):
+            core.patch_tinker_sample_response_extra_allow()
+    else:
         core.patch_tinker_sample_response_extra_allow()
+        assert tinker.types.SampleResponse is before
 
 
 def test_interaction_dataclass_has_routing_id_default_none():
@@ -262,15 +274,13 @@ def test_chat_records_routing_id(routing_id):
 
 
 def test_routing_id_of_ignores_garbage():
+    from types import SimpleNamespace
+
     assert routing_id_of(make_response([1], routing_id=12)) == 12
     assert routing_id_of(make_response([1])) is None
-    weird = tinker.types.SampleResponse.model_validate(
-        {"sequences": [{"stop_reason": "stop", "tokens": [1], "routing_id": "77"}], "type": "sample"}
-    )
+    weird = SimpleNamespace(sequences=[SimpleNamespace(stop_reason="stop", tokens=[1], routing_id="77")])
     assert routing_id_of(weird) == 77
-    bad = tinker.types.SampleResponse.model_validate(
-        {"sequences": [{"stop_reason": "stop", "tokens": [1], "routing_id": "x"}], "type": "sample"}
-    )
+    bad = SimpleNamespace(sequences=[SimpleNamespace(stop_reason="stop", tokens=[1], routing_id="x")])
     assert routing_id_of(bad) is None
 
 

@@ -876,6 +876,7 @@ def environment_route(
         program=environment.program,
         program_options=program_options(environment, phase),
         harness_options=harness_options(environment, phase),
+        harness_timeout_s=environment.harness_timeout_s,
         agents=environment.agents,
         web_guard=dict(environment.web_guard) if environment.web_guard is not None else None,
     )

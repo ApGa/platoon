@@ -429,7 +429,13 @@ class HarborSession:
     ) -> None:
         self.id = uuid.uuid4().hex[:12]
         self.task = task
-        self.instruction = task.goal or harbor_task.instruction
+        if task.goal:
+            self.instruction = task.goal
+        else:
+            raw_instruction = harbor_task.instruction
+            self.instruction = (
+                service.prompt_filter(raw_instruction) if service.prompt_filter is not None else raw_instruction
+            )
         self.harbor_task = harbor_task
         self.rollout_id = rollout_id
         # What the agents act on: the sandbox, or its agents' view where it honors users (lease.sandbox is root's).
@@ -467,12 +473,11 @@ class HarborSession:
 
     @property
     def agent_timeout_s(self) -> float | None:
-        """The task's wall clock for its agent: ``[agent].timeout_sec`` times the service's
-        ``agent_timeout_multiplier`` (None when the task sets none).  Harness rollouts cap the harness with it."""
+        """The task's wall clock for its agent: the service's ``agent_timeout_s`` override (when set) or
+        ``[agent].timeout_sec``, scaled by ``agent_timeout_multiplier`` (None when neither sets one).  Harness
+        rollouts cap the harness with it."""
 
-        if self.harbor_task.agent_timeout_s is None:
-            return None
-        return self.harbor_task.agent_timeout_s * self._service.agent_timeout_multiplier
+        return self._service.resolve_agent_timeout_s(self.harbor_task.agent_timeout_s)
 
     @property
     def task_mcp_servers(self) -> list[dict[str, Any]]:
