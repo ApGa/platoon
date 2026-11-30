@@ -28,6 +28,7 @@ Security properties (informed by PrimeIntellect's ``verifiers`` egress proxy and
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import logging
 import os
@@ -35,11 +36,12 @@ import shutil
 import socket
 import ssl
 import time
+import urllib.request
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from platoon.sandbox.base import DownloadReport, ExecResult, Sandbox, SandboxSnapshot
 from platoon.sandbox.network import NetworkPolicy
@@ -288,6 +290,59 @@ async def _relay(
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
+@dataclass(frozen=True)
+class _UpstreamProxy:
+    """Parsed HTTP upstream proxy endpoint for chaining out of proxy-only enclaves (e.g. HPC compute nodes)."""
+
+    host: str
+    port: int
+    auth_header: str | None = None
+
+
+def _matches_no_proxy(host: str, no_proxy: str) -> bool:
+    """Return True when ``host`` is covered by a comma-separated ``NO_PROXY`` string."""
+
+    normalized = host.lower().strip("[]").rstrip(".")
+    for raw in no_proxy.split(","):
+        entry = raw.strip().lower()
+        if not entry:
+            continue
+        if entry == "*":
+            return True
+        if entry.startswith("[") and "]" in entry:
+            entry = entry[1 : entry.index("]")]
+        elif entry.count(":") == 1:
+            entry = entry.partition(":")[0]
+        entry = entry.lstrip(".").rstrip(".")
+        if entry and (normalized == entry or normalized.endswith(f".{entry}")):
+            return True
+    return False
+
+
+def _parse_upstream_proxy(raw: str) -> _UpstreamProxy | None:
+    """Parse an HTTP proxy URL into host, port, and optional Basic Proxy-Authorization value."""
+
+    if not raw or not raw.strip():
+        return None
+    parts = urlsplit(raw.strip() if "://" in raw else f"http://{raw.strip()}")
+    if parts.scheme.lower() != "http":
+        logger.debug("Ignoring non-http upstream proxy scheme %r in EgressProxy", parts.scheme)
+        return None
+    host = parts.hostname
+    if not host:
+        return None
+    port = parts.port or 80
+    auth_header: str | None = None
+    if parts.username is not None:
+        creds = f"{unquote(parts.username)}:{unquote(parts.password or '')}".encode()
+        auth_header = "Basic " + base64.b64encode(creds).decode("ascii")
+    return _UpstreamProxy(host=host, port=port, auth_header=auth_header)
+
+
+def _format_authority(host: str, port: int) -> str:
+    return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+
+
 class EgressProxy:
     """Async host-side HTTP/HTTPS proxy enforcing a live-updatable :class:`NetworkPolicy`."""
 
@@ -297,10 +352,14 @@ class EgressProxy:
         *,
         phase: str = "agent",
         socket_dir: Path | None = None,
+        upstream_proxy: str | None = None,
+        use_env_proxy: bool = True,
     ) -> None:
         self._policy = policy
         self._phase = phase
         self._socket_dir = socket_dir
+        self._explicit_upstream_proxy = _parse_upstream_proxy(upstream_proxy) if upstream_proxy else None
+        self._use_env_proxy = use_env_proxy
         self._owned_dir: Path | None = None
         self._socket_path: Path | None = None
         self._server: asyncio.Server | None = None
@@ -310,6 +369,25 @@ class EgressProxy:
         self._allowed_count = 0
         self._denied_count = 0
         self._denied_hosts: dict[str, int] = {}
+
+    def _select_upstream_proxy(self, scheme: str, host: str) -> _UpstreamProxy | None:
+        """Select an upstream HTTP proxy for ``(scheme, host)``, if explicitly configured or set in host env."""
+
+        if self._explicit_upstream_proxy is not None:
+            return self._explicit_upstream_proxy
+        if not self._use_env_proxy:
+            return None
+        normalized = host.lower().strip("[]").rstrip(".")
+        if normalized in ("127.0.0.1", "localhost", "::1"):
+            return None
+        proxies = urllib.request.getproxies_environment()
+        no_proxy = proxies.get("no", "")
+        if no_proxy and _matches_no_proxy(normalized, no_proxy):
+            return None
+        candidate = proxies.get(scheme) or proxies.get("all")
+        if not candidate:
+            return None
+        return _parse_upstream_proxy(candidate)
 
     @property
     def policy(self) -> NetworkPolicy:
@@ -495,7 +573,12 @@ class EgressProxy:
             await asyncio.wait_for(writer.drain(), timeout=_HEADER_TIMEOUT_S)
 
     async def _resolve_and_check(
-        self, policy: NetworkPolicy, host: str, port: int
+        self,
+        policy: NetworkPolicy,
+        host: str,
+        port: int,
+        *,
+        allow_unresolved: bool = False,
     ) -> tuple[bool, str, list[tuple[int, int, int, str, Any]]]:
         """Check ``policy`` before and after host-side DNS resolution; return ``(allowed, reason, addrinfos)``."""
 
@@ -509,8 +592,12 @@ class EgressProxy:
                 timeout=_CONNECT_TIMEOUT_S,
             )
         except (OSError, TimeoutError) as exc:
+            if allow_unresolved:
+                return True, "allowed", []
             return False, f"dns_error:{type(exc).__name__}", []
         if not addrinfos:
+            if allow_unresolved:
+                return True, "allowed", []
             return False, "dns_empty", []
         resolved_ips = list(dict.fromkeys(str(info[4][0]) for info in addrinfos))
         allowed, reason = policy.permits_host(host, resolved_ips=resolved_ips)
@@ -536,6 +623,42 @@ class EgressProxy:
                 sock.close()
         assert last_error is not None
         raise last_error
+
+    async def _dial_upstream_proxy(
+        self, upstream: _UpstreamProxy
+    ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        """Open a TCP connection to a configured upstream HTTP proxy."""
+
+        return await asyncio.wait_for(
+            asyncio.open_connection(upstream.host, upstream.port),
+            timeout=_CONNECT_TIMEOUT_S,
+        )
+
+    async def _dial_connect_via_upstream(
+        self, upstream: _UpstreamProxy, host: str, port: int
+    ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        """Open a ``CONNECT`` tunnel to ``host:port`` through an upstream HTTP proxy."""
+
+        authority = _format_authority(host, port)
+        upstream_reader, upstream_writer = await self._dial_upstream_proxy(upstream)
+        try:
+            req_lines = [f"CONNECT {authority} HTTP/1.1", f"Host: {authority}"]
+            if upstream.auth_header:
+                req_lines.append(f"Proxy-Authorization: {upstream.auth_header}")
+            req_lines.append("Proxy-Connection: keep-alive")
+            upstream_writer.write(("\r\n".join(req_lines) + "\r\n\r\n").encode("iso-8859-1"))
+            await asyncio.wait_for(upstream_writer.drain(), timeout=_HEADER_TIMEOUT_S)
+            resp_head = await asyncio.wait_for(upstream_reader.readuntil(b"\r\n\r\n"), timeout=_HEADER_TIMEOUT_S)
+            status_line = resp_head.split(b"\r\n", 1)[0].decode("iso-8859-1", errors="replace")
+            status_parts = status_line.split(" ", 2)
+            if len(status_parts) < 2 or not status_parts[1].startswith("2"):
+                raise ConnectionError(f"upstream proxy CONNECT rejected: {status_line}")
+            return upstream_reader, upstream_writer
+        except Exception:
+            with contextlib.suppress(Exception):
+                upstream_writer.close()
+                await upstream_writer.wait_closed()
+            raise
 
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         task = asyncio.current_task()
@@ -609,7 +732,10 @@ class EgressProxy:
             await self._send_error(writer, 400, "Bad Request", f"Invalid CONNECT target: {target!r}")
             return None
         host, port = authority
-        allowed, reason, addrinfos = await self._resolve_and_check(policy, host, port)
+        upstream = self._select_upstream_proxy("https", host)
+        allowed, reason, addrinfos = await self._resolve_and_check(
+            policy, host, port, allow_unresolved=upstream is not None
+        )
         if not allowed:
             self._record(phase=phase, method="CONNECT", host=host, port=port, allowed=False, reason=reason)
             status = 502 if reason.startswith("dns_") else 403
@@ -645,7 +771,10 @@ class EgressProxy:
                 return None
 
         try:
-            upstream_reader, upstream_writer = await self._dial(addrinfos)
+            if upstream is not None:
+                upstream_reader, upstream_writer = await self._dial_connect_via_upstream(upstream, host, port)
+            else:
+                upstream_reader, upstream_writer = await self._dial(addrinfos)
         except Exception as exc:
             self._record(
                 phase=phase,
@@ -705,7 +834,10 @@ class EgressProxy:
                     )
                     return None
 
-        allowed, reason, addrinfos = await self._resolve_and_check(policy, host, port)
+        upstream = self._select_upstream_proxy("http", host)
+        allowed, reason, addrinfos = await self._resolve_and_check(
+            policy, host, port, allow_unresolved=upstream is not None
+        )
         if not allowed:
             self._record(phase=phase, method=method, host=host, port=port, allowed=False, reason=reason)
             status = 502 if reason.startswith("dns_") else 403
@@ -720,15 +852,25 @@ class EgressProxy:
             return None
 
         try:
-            upstream_reader, upstream_writer = await self._dial(addrinfos)
+            if upstream is not None:
+                upstream_reader, upstream_writer = await self._dial_upstream_proxy(upstream)
+            else:
+                upstream_reader, upstream_writer = await self._dial(addrinfos)
         except Exception as exc:
             await self._send_error(writer, 502, "Bad Gateway", f"Upstream connection failed: {type(exc).__name__}")
             return None
 
         self._record(phase=phase, method=method, host=host, port=port, allowed=True, reason="allowed")
 
-        # Forward origin-form request with hop-by-hop headers stripped and Connection: close for clean framing.
-        out_lines = [f"{method} {origin_path} {version}"]
+        # Forward origin-form request directly (or absolute-form to an upstream HTTP proxy) with hop-by-hop
+        # headers stripped and Connection: close for clean framing.
+        if upstream is not None:
+            host_part = f"[{host}]" if ":" in host else host
+            authority = host_part if port == 80 else f"{host_part}:{port}"
+            req_target = f"http://{authority}{origin_path}"
+        else:
+            req_target = origin_path
+        out_lines = [f"{method} {req_target} {version}"]
         has_host = False
         for name, value in headers:
             lower = name.lower()
@@ -742,6 +884,10 @@ class EgressProxy:
             if port != 80:
                 host_value = f"{host_value}:{port}"
             out_lines.append(f"Host: {host_value}")
+        if upstream is not None:
+            if upstream.auth_header:
+                out_lines.append(f"Proxy-Authorization: {upstream.auth_header}")
+            out_lines.append("Proxy-Connection: close")
         out_lines.append("Connection: close")
         upstream_writer.write(("\r\n".join(out_lines) + "\r\n\r\n").encode("iso-8859-1"))
         await asyncio.wait_for(upstream_writer.drain(), timeout=_HEADER_TIMEOUT_S)

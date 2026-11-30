@@ -305,3 +305,106 @@ async def test_env_overlay_sandbox_tracks_live_route_and_stops_proxy() -> None:
     await overlay.stop()
     assert inner.stopped
     assert not socket_path.exists()
+
+
+@pytest.mark.asyncio
+async def test_egress_proxy_chains_through_upstream_http_proxy_and_still_blocks() -> None:
+    """When an upstream HTTP proxy is configured, allowed HTTP/CONNECT requests chain through it while
+    blocked hosts and spoofed TLS SNI are still rejected locally before touching the upstream proxy."""
+
+    upstream_requests: list[bytes] = []
+
+    async def handle_upstream(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            head = await reader.readuntil(b"\r\n\r\n")
+            upstream_requests.append(head)
+            first_line = head.split(b"\r\n", 1)[0].decode("iso-8859-1")
+            if first_line.startswith("CONNECT "):
+                writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                await writer.drain()
+                data = await asyncio.wait_for(reader.read(4096), timeout=5.0)
+                writer.write(b"TUNNELED:" + data)
+                await writer.drain()
+            else:
+                body = b"from-upstream-proxy"
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: "
+                    + str(len(body)).encode()
+                    + b"\r\nConnection: close\r\n\r\n"
+                    + body
+                )
+                await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    upstream_server = await asyncio.start_server(handle_upstream, "127.0.0.1", 0)
+    upstream_port = upstream_server.sockets[0].getsockname()[1]
+
+    try:
+        policy = NetworkPolicy(mode="public", blocked_hosts=("blocked.example",))
+        proxy = EgressProxy(
+            policy,
+            upstream_proxy=f"http://user:secret@127.0.0.1:{upstream_port}",
+        )
+        proxy_port = await proxy.start_tcp()
+        try:
+            # 1. Blocked host is rejected locally and never hits the upstream proxy.
+            denied = await _raw_proxy_request(
+                host="127.0.0.1",
+                port=proxy_port,
+                payload=b"GET http://blocked.example/secret HTTP/1.1\r\nHost: blocked.example\r\n\r\n",
+            )
+            assert b"403 Forbidden" in denied
+            assert len(upstream_requests) == 0
+
+            # 2. Allowed plain HTTP chains in absolute-form with Proxy-Authorization.
+            ok_http = await _raw_proxy_request(
+                host="127.0.0.1",
+                port=proxy_port,
+                payload=b"GET http://allowed.invalid/pkg HTTP/1.1\r\nHost: allowed.invalid\r\n\r\n",
+            )
+            assert b"200 OK" in ok_http
+            assert b"from-upstream-proxy" in ok_http
+            assert len(upstream_requests) == 1
+            assert upstream_requests[0].startswith(b"GET http://allowed.invalid/pkg HTTP/1.1\r\n")
+            assert b"Proxy-Authorization: Basic dXNlcjpzZWNyZXQ=" in upstream_requests[0]
+
+            # 3. Allowed CONNECT chains CONNECT through upstream proxy and relays tunnel bytes.
+            reader, writer = await asyncio.open_connection("127.0.0.1", proxy_port)
+            try:
+                writer.write(b"CONNECT allowed.invalid:443 HTTP/1.1\r\nHost: allowed.invalid:443\r\n\r\n")
+                await writer.drain()
+                established = await reader.readuntil(b"\r\n\r\n")
+                assert b"200 Connection Established" in established
+                writer.write(b"hello-over-tunnel")
+                await writer.drain()
+                tunnel_resp = await asyncio.wait_for(reader.read(4096), timeout=5.0)
+                assert tunnel_resp == b"TUNNELED:hello-over-tunnel"
+            finally:
+                writer.close()
+                await writer.wait_closed()
+            assert len(upstream_requests) == 2
+            assert upstream_requests[1].startswith(b"CONNECT allowed.invalid:443 HTTP/1.1\r\n")
+
+            # 4. Spoofed TLS SNI on CONNECT is blocked locally before dialing upstream proxy.
+            reader, writer = await asyncio.open_connection("127.0.0.1", proxy_port)
+            try:
+                writer.write(b"CONNECT allowed.invalid:443 HTTP/1.1\r\nHost: allowed.invalid:443\r\n\r\n")
+                await writer.drain()
+                established = await reader.readuntil(b"\r\n\r\n")
+                assert b"200 Connection Established" in established
+                writer.write(_build_client_hello("blocked.example"))
+                await writer.drain()
+                eof = await asyncio.wait_for(reader.read(1024), timeout=5.0)
+                assert eof == b""
+            finally:
+                writer.close()
+                await writer.wait_closed()
+            assert len(upstream_requests) == 2  # Never dialed upstream for spoofed SNI!
+        finally:
+            await proxy.stop()
+    finally:
+        upstream_server.close()
+        await upstream_server.wait_closed()
+
