@@ -115,7 +115,7 @@ BUILDERS = ("oci", "def", "docker")
 # The builder that builds images a sandbox provider runs: SIF files for singularity (def where the runtime is
 # Apptainer: provider_builder), local images for docker.  The other providers pull their images from a registry
 # (enroot), or run none (process).
-PROVIDER_BUILDERS = {"singularity": "oci", "docker": "docker"}
+PROVIDER_BUILDERS = {"singularity": "oci", "gvisor": "oci", "docker": "docker"}
 _SQUASHFS_MAGIC = b"hsqs"
 # A "# syntax=" parser directive, and the frontend images of Docker's own Dockerfile syntax, 1.x releases (and
 # latest) without labs features, which BuildKit's built-in Dockerfile frontend implements.
