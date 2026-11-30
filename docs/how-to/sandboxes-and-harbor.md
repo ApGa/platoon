@@ -68,6 +68,13 @@ Both providers keep the host's environment out of their sandboxes, `TERM` and pr
 commands in a sandbox need a proxy, set its variables in the Harbor service's `env`
 ([step 2](#2-point-a-config-at-the-dataset)).
 
+For workloads that need root capabilities inside a container (nested Docker, `iptables`, `strace`, `mount`, or user
+switching without `--fakeroot` / subordinate ids), Platoon also provides `provider: gvisor` (wrapping
+`hpc_sandbox.GvisorProvider`, requiring `runsc` on `PATH`). Standalone `gvisor` runs single sandboxes; for
+multi-container stacks with `privileged: true` or `cap_add` sidecars on HPC clusters, set `gvisor: true` (or a mapping
+of `GvisorProvider` options such as `{platform: systrap, net_raw: true}`) inside `singularity` or `enroot`
+`provider_options` to run privileged services in gVisor inside the pod.
+
 ### The singularity provider's root filesystem
 
 `rootfs_layout` picks how each sandbox gets its root filesystem, and `HPC_SANDBOX_ROOTFS_LAYOUT` in the job's
