@@ -82,6 +82,7 @@ def test_gvisor_provider_refusals_and_availability(tmp_path: Path, monkeypatch):
     assert "gives no service such privileges" in (privilege_refusal("gvisor", {}) or "")
 
     # Unavailable when runsc is missing from PATH, available once present.
+    monkeypatch.setitem(sys.modules, "hpc_sandbox", types.ModuleType("hpc_sandbox"))
     empty = tmp_path / "empty-bin"
     empty.mkdir()
     monkeypatch.setenv("PATH", str(empty))
