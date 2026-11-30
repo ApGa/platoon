@@ -715,7 +715,11 @@ class HarborEnvironmentService:
         {privileges: false}`` plans them) that the provider would not give (:func:`platoon.sandbox.privilege_refusal`):
         every rollout of theirs would be refused as it opens."""
 
-        if self._locked is None or not names or (refusal := privilege_refusal(self._provider)) is None:
+        if (
+            self._locked is None
+            or not names
+            or (refusal := privilege_refusal(self._provider, self._provider_options)) is None
+        ):
             return
         lock = self._locked.dataset(fetch_allowed=False).lock
         asking = {
@@ -1540,7 +1544,7 @@ class HarborEnvironmentService:
             index=index,
             compose=compose,
             stack_refusal=self.stacks_refusal(),
-            privilege_refusal=privilege_refusal(self._provider),
+            privilege_refusal=privilege_refusal(self._provider, self._provider_options),
             on_host_network=self.stacks == "host_network",
         )
 
