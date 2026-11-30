@@ -149,6 +149,7 @@ class HarnessResult:
     final_message: str | None
     timed_out: bool
     logs_path: str | None
+    stopped_early: bool = False
 
 
 def resolve_placement(requested: PlacementMode, session: EnvSession) -> Placement:
@@ -199,6 +200,7 @@ class HarnessRunner:
         toolchain: str | None = None,
         toolchain_root: str | None = None,
         options: Mapping[str, Any] | None = None,
+        stop_event: asyncio.Event | None = None,
     ) -> HarnessResult:
         """Run ``spec`` to completion, a timeout, or cancellation; the harness never outlives this call.
 
@@ -249,14 +251,27 @@ class HarnessRunner:
             no_proxy = ",".join(filter(None, (os.environ.get("NO_PROXY"), LOOPBACK_HOSTS)))
             env = {"NO_PROXY": no_proxy, "no_proxy": no_proxy, **rendered.env}
             spec_timeout = harness_timeout_s if harness_timeout_s is not None else spec.timeout_s
-            exit_code, output, timed_out = await host.launch(
-                rendered.argv, env=env, timeout_s=_earliest(spec_timeout, timeout_s), log_path=log_path
+            effective_stop_event = stop_event
+            if effective_stop_event is None and getattr(agent, "stop_on_truncation", False):
+                ensure = getattr(agent, "ensure_stop_event", None)
+                if callable(ensure):
+                    effective_stop_event = ensure()
+            exit_code, output, timed_out, stopped_early = await host.launch(
+                rendered.argv,
+                env=env,
+                timeout_s=_earliest(spec_timeout, timeout_s),
+                log_path=log_path,
+                stop_event=effective_stop_event,
             )
-            final_message = await _final_message(spec, rendered, host, output)
+            final_message = None if stopped_early else await _final_message(spec, rendered, host, output)
         finally:
             await host.close()
         return HarnessResult(
-            exit_code=exit_code, final_message=final_message, timed_out=timed_out, logs_path=str(log_path)
+            exit_code=exit_code,
+            final_message=final_message,
+            timed_out=timed_out,
+            logs_path=str(log_path),
+            stopped_early=stopped_early,
         )
 
     async def _install(self, spec: HarnessSpec, host: _Host, log_path: Path, toolchain: str | None) -> None:
@@ -394,8 +409,14 @@ class _Host(Protocol):
     async def exists(self, path: str) -> bool: ...
     async def read(self, path: str) -> str | None: ...
     async def launch(
-        self, argv: tuple[str, ...], *, env: dict[str, str], timeout_s: float | None, log_path: Path
-    ) -> tuple[int | None, str, bool]: ...
+        self,
+        argv: tuple[str, ...],
+        *,
+        env: dict[str, str],
+        timeout_s: float | None,
+        log_path: Path,
+        stop_event: asyncio.Event | None = None,
+    ) -> tuple[int | None, str, bool, bool]: ...
     async def close(self) -> None: ...
 
 
@@ -422,7 +443,7 @@ class _LocalHost:
 
     async def shell(self, command: str, *, timeout_s: float) -> tuple[int | None, str]:
         with scratch.temporary_file() as output:
-            exit_code, _ = await self._spawn(
+            exit_code, _, _ = await self._spawn(
                 ["/bin/sh", "-c", command], cwd=self.state_dir, env=self._env({}), stdout=output, timeout_s=timeout_s
             )
             output.seek(0)
@@ -447,21 +468,39 @@ class _LocalHost:
             return None
 
     async def launch(
-        self, argv: tuple[str, ...], *, env: dict[str, str], timeout_s: float | None, log_path: Path
-    ) -> tuple[int | None, str, bool]:
+        self,
+        argv: tuple[str, ...],
+        *,
+        env: dict[str, str],
+        timeout_s: float | None,
+        log_path: Path,
+        stop_event: asyncio.Event | None = None,
+    ) -> tuple[int | None, str, bool, bool]:
         start = log_path.stat().st_size if log_path.exists() else 0
         with log_path.open("ab") as log:
-            exit_code, timed_out = await self._spawn(
-                list(argv), cwd=self.workdir, env=self._env(env), stdout=log, timeout_s=timeout_s
+            exit_code, timed_out, stopped_early = await self._spawn(
+                list(argv),
+                cwd=self.workdir,
+                env=self._env(env),
+                stdout=log,
+                timeout_s=timeout_s,
+                stop_event=stop_event,
             )
         with log_path.open("rb") as log:
             log.seek(start)
             output = log.read().decode("utf-8", "replace")
-        return exit_code, output, timed_out
+        return exit_code, output, timed_out, stopped_early
 
     async def _spawn(
-        self, argv: list[str], *, cwd: str, env: dict[str, str], stdout, timeout_s: float | None
-    ) -> tuple[int | None, bool]:
+        self,
+        argv: list[str],
+        *,
+        cwd: str,
+        env: dict[str, str],
+        stdout,
+        timeout_s: float | None,
+        stop_event: asyncio.Event | None = None,
+    ) -> tuple[int | None, bool, bool]:
         try:
             process = await asyncio.create_subprocess_exec(
                 *argv,
@@ -476,13 +515,37 @@ class _LocalHost:
             raise HarnessSetupError(f"cannot start {argv[0]!r}: {exc}") from exc
         register_process_group(process.pid)  # its own session: out of reach of the worker's process-group kill
         timed_out = False
+        stopped_early = False
         try:
-            await asyncio.wait_for(process.wait(), timeout_s)
-        except TimeoutError:
-            timed_out = True
+            if stop_event is None:
+                try:
+                    await asyncio.wait_for(process.wait(), timeout_s)
+                except TimeoutError:
+                    timed_out = True
+            else:
+                wait_task = asyncio.create_task(process.wait())
+                stop_task = asyncio.create_task(stop_event.wait())
+                try:
+                    done, pending = await asyncio.wait(
+                        (wait_task, stop_task),
+                        timeout=timeout_s,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    for task in pending:
+                        task.cancel()
+                    if pending:
+                        await asyncio.gather(*pending, return_exceptions=True)
+                    if not done:
+                        timed_out = True
+                    elif stop_task in done and wait_task not in done:
+                        stopped_early = True
+                finally:
+                    for task in (wait_task, stop_task):
+                        if not task.done():
+                            task.cancel()
         finally:
             await _kill_process_group(process, self._kill_grace_s)
-        return process.returncode, timed_out
+        return process.returncode, timed_out, stopped_early
 
     async def close(self) -> None:
         shutil.rmtree(self.state_dir, ignore_errors=True)
@@ -569,8 +632,14 @@ class _SandboxHost:
         return result.stdout if result.exit_code == 0 else None
 
     async def launch(
-        self, argv: tuple[str, ...], *, env: dict[str, str], timeout_s: float | None, log_path: Path
-    ) -> tuple[int | None, str, bool]:
+        self,
+        argv: tuple[str, ...],
+        *,
+        env: dict[str, str],
+        timeout_s: float | None,
+        log_path: Path,
+        stop_event: asyncio.Event | None = None,
+    ) -> tuple[int | None, str, bool, bool]:
         backstop = None if timeout_s is None else timeout_s + 2 * self._kill_grace_s + 60
         execution = asyncio.ensure_future(
             self._sandbox.exec(
@@ -580,13 +649,37 @@ class _SandboxHost:
             )
         )
         timed_out = False
+        stopped_early = False
+        result: ExecResult | None = None
         try:
-            try:
-                result: ExecResult | None = await asyncio.wait_for(asyncio.shield(execution), timeout_s)
-            except TimeoutError:
-                timed_out = True
-                await self._kill_marked()
-                result = await _settle(execution, self._kill_grace_s + 60)
+            if stop_event is None:
+                try:
+                    result = await asyncio.wait_for(asyncio.shield(execution), timeout_s)
+                except TimeoutError:
+                    timed_out = True
+                    await self._kill_marked()
+                    result = await _settle(execution, self._kill_grace_s + 60)
+            else:
+                stop_task = asyncio.create_task(stop_event.wait())
+                try:
+                    done, _ = await asyncio.wait(
+                        (execution, stop_task),
+                        timeout=timeout_s,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                finally:
+                    if not stop_task.done():
+                        stop_task.cancel()
+                        await asyncio.gather(stop_task, return_exceptions=True)
+                if execution in done:
+                    result = execution.result()
+                else:
+                    if stop_task in done:
+                        stopped_early = True
+                    else:
+                        timed_out = True
+                    await self._kill_marked()
+                    result = await _settle(execution, self._kill_grace_s + 60)
         finally:
             await self._kill_marked()
             execution.cancel()
@@ -594,7 +687,7 @@ class _SandboxHost:
         with log_path.open("a", encoding="utf-8") as log:
             log.write(output)
         exit_code = None if result is None else result.exit_code
-        return exit_code, output, timed_out or (result is not None and result.timed_out)
+        return exit_code, output, timed_out or (result is not None and result.timed_out), stopped_early
 
     async def _kill_marked(self) -> None:
         """Kill every process in the sandbox that carries this launch's marker.

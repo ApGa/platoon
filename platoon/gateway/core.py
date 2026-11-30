@@ -104,6 +104,8 @@ MAX_BUDGET_STOPS = 8
 BUDGET_STOP_PREFIX = "platoon-budget-"
 # ``AgentSession.misc`` key (and so trajectory misc key) of an agent's gateway step budget.
 BUDGET_MISC_KEY = "budget"
+# ``AgentSession.misc`` key (and so trajectory misc key) when ``stop_on_truncation`` ended the agent.
+TRUNCATION_STOP_MISC_KEY = "truncation_stop"
 # Agents one rollout may mint over HTTP (``POST /v1/platoon/agents``): model code in a sandbox can read an agent key,
 # so minting is capped.  ``PLATOON_MAX_MINTED_AGENTS`` sets another default for a process.
 DEFAULT_MAX_MINTED_AGENTS = 64
@@ -282,6 +284,11 @@ class GatewayShutDownError(AgentClosedError):
 class AgentLimitError(GatewayError, ValueError):
     """A request refused at a limit: a rollout that minted its limit of agents, or an agent that kept calling after
     its step budget was spent.  Transports answer it as an invalid request (HTTP 400)."""
+
+
+class TruncationStopError(AgentLimitError):
+    """A policy call stopped because the agent hit its completion token limit (``stop_reason == "length"``) under
+    ``stop_on_truncation``.  Transports answer it as an invalid request (HTTP 400) without counting a gateway error."""
 
 
 class CallKindRefusedError(GatewayError, ValueError):
@@ -1008,6 +1015,19 @@ class AgentSession:
     # Whether judges run (the rollout's ``judges``, inherited): False refuses this agent's ``judge`` calls and
     # ``judge``-role children with JudgesOffError, and turns off the verifiers of its children.
     judges: bool = True
+    # Whether a policy completion with ``stop_reason == "length"`` immediately stops this agent (sets
+    # ``truncation_stopped``, fires ``stop_event``, refuses further policy calls, and scores 0 without grading).
+    stop_on_truncation: bool = False
+    truncation_stopped: bool = False
+    stop_event: asyncio.Event | None = field(default=None, repr=False)
+
+    def ensure_stop_event(self) -> asyncio.Event:
+        """Return an ``asyncio.Event`` that is set as soon as this agent is stopped early (e.g. on truncation)."""
+        if self.stop_event is None:
+            self.stop_event = asyncio.Event()
+        if self.truncation_stopped:
+            self.stop_event.set()
+        return self.stop_event
 
     @property
     def api_key(self) -> str:
@@ -1078,6 +1098,11 @@ class AgentSession:
         if kind == "policy":
             self.policy_calls += 1
             self.call_tally.recorded += 1
+            if self.stop_on_truncation and response.stop_reason == "length":
+                self.truncation_stopped = True
+                self.misc[TRUNCATION_STOP_MISC_KEY] = {"stopped": True, "call_id": response.call_id}
+                if self.stop_event is not None:
+                    self.stop_event.set()
         timing = response.timing
         if self.timeline is not None and timing is not None:
             self.timeline.record(
@@ -1485,6 +1510,10 @@ class ModelGateway:
             raise agent.refuse_judge("A judge call")
         self._ensure_running()
         self._ensure_open(agent)
+        if kind == "policy" and agent.truncation_stopped:
+            raise TruncationStopError(
+                f"Agent {agent.agent_id} hit the completion token limit and was stopped (stop_on_truncation=True)"
+            )
         runtime = self.runtime(agent.policy)
         if isinstance(request, PreparedCall):
             call = request
@@ -1646,6 +1675,7 @@ class ModelGateway:
             access=access,
         )
         child.tools = parent.tools
+        child.stop_on_truncation = parent.stop_on_truncation and role != JUDGE_ROLE
         return child
 
     def mint_subagent(self, parent: AgentSession, *, role: str, goal: str | None = None) -> AgentSession:

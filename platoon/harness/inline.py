@@ -43,7 +43,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 from platoon.gateway import mcp as tool_plane
-from platoon.gateway.core import BUDGET_MISC_KEY, ChatRequest
+from platoon.gateway.core import BUDGET_MISC_KEY, ChatRequest, TruncationStopError
 from platoon.harness.agent import AgentResult, ChatReply, McpEndpoint, ModelEndpoint
 from platoon.harness.budget import AgentBudget, make_tracker
 from platoon.harness.spec import HarnessSpecError
@@ -187,10 +187,19 @@ class InlineAgentContext:
         if tools:
             params["tools"] = [dict(tool) for tool in tools]
         request = ChatRequest.from_params([dict(message) for message in messages], params)
+        if kind == "policy" and self.agent.truncation_stopped:
+            raise TruncationStopError(
+                f"Agent {self.agent.agent_id} hit the completion token limit and was stopped (stop_on_truncation=True)"
+            )
         if kind == "policy" and self.agent.over_call_cap():
             response = self.runtime.gateway.budget_stop(self.agent)
         else:
             response = await self.runtime.gateway.chat(self.agent, request, kind=kind)
+            if kind == "policy" and self.agent.truncation_stopped:
+                raise TruncationStopError(
+                    f"Agent {self.agent.agent_id} hit the completion token limit and was stopped "
+                    "(stop_on_truncation=True)"
+                )
         return ChatReply(
             call_id=response.call_id,
             message=response.message(),
@@ -346,6 +355,19 @@ def crash_outcome(policy: HarnessExitPolicy, *, reason: str, gateway_errors: int
     return None, "harness_crash"
 
 
+def truncation_outcome() -> Outcome:
+    """Zero-reward scored outcome produced directly by Platoon when ``stop_on_truncation`` stops an agent."""
+
+    from platoon.envs.service import PLATOON_ZERO_KEY, Outcome
+
+    return Outcome(
+        status="scored",
+        rewards={"reward": 0.0},
+        reason="truncation",
+        metadata={PLATOON_ZERO_KEY: True},
+    )
+
+
 async def grade_session(session: EnvSession, *, reason: str | None = None) -> Outcome:
     """Grade ``session``, failing closed: a grader that raises is an infra error, never a score.
 
@@ -411,6 +433,8 @@ async def run_agent(ctx: InlineAgentContext, *, timeout: float | None = None) ->
     try:
         try:
             result = await asyncio.wait_for(ctx.harness.fn(ctx), timeout)
+        except TruncationStopError:
+            result = AgentResult("limit")
         except TimeoutError as exc:
             result = AgentResult("timeout", error=f"Agent timed out{f' after {timeout}s' if timeout else ''}: {exc}")
         except asyncio.CancelledError:
@@ -428,7 +452,7 @@ async def run_agent(ctx: InlineAgentContext, *, timeout: float | None = None) ->
                 result.status == "completed" and ctx.harness.budget_enforcement == "gateway" and agent.budget_exhausted
             ):
                 result = dataclasses.replace(result, status="limit")  # the gateway ended it at its step budget
-        if result.status != "timeout":  # the agent's deadline, or a timeout its harness reports, ends its children
+        if result.status != "timeout" and not agent.truncation_stopped:  # timeout or truncation ends children now
             try:
                 await ctx.wait_children(deadline)
             except asyncio.CancelledError:
@@ -451,5 +475,6 @@ __all__ = [
     "grade_session",
     "recorded_task",
     "run_agent",
+    "truncation_outcome",
     "with_reason",
 ]
