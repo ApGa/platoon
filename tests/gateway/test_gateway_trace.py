@@ -81,25 +81,42 @@ def test_multi_turn_trace_becomes_prefix_merged_datums(gateway, sampler):
     )
 
     prompts = [call.prompt.to_ints() for call in calls]
-    # The cookbook renderer re-renders a history tool call with a leading newline, so the second prompt does not
-    # extend the first call (a new datum), while the plain-text third turn extends the second (merged).
-    assert prompts[1][: len(prompts[0]) + len(calls[0].tokens)] != prompts[0] + calls[0].tokens
+    # Plain-text third turn always extends the second (merged). Depending on the installed
+    # tinker-cookbook version, the tool-call first turn either prefix-merges into turn 2 (0.7+)
+    # or re-renders with a leading newline so it forms its own datum (0.4.x).
+    turn0_merged = prompts[1][: len(prompts[0]) + len(calls[0].tokens)] == prompts[0] + calls[0].tokens
     assert prompts[2][: len(prompts[1]) + len(calls[1].tokens)] == prompts[1] + calls[1].tokens
 
-    first, merged, helper_datum = result.datums
-    sequence = prompts[0] + calls[0].tokens
-    assert first.model_input.to_ints() == sequence[:-1]
-    assert tokens(first, "target_tokens") == sequence[1:]
-    assert tokens(first, "mask") == [0.0] * (len(prompts[0]) - 1) + [1.0] * len(calls[0].tokens)
+    if turn0_merged:
+        merged, helper_datum = result.datums
+        sequence = prompts[2] + calls[2].tokens
+        assert merged.model_input.to_ints() == sequence[:-1]
+        expected_mask = (
+            [0.0] * len(prompts[0])
+            + [1.0] * len(calls[0].tokens)
+            + [0.0] * (len(prompts[1]) - len(prompts[0]) - len(calls[0].tokens))
+            + [1.0] * len(calls[1].tokens)
+            + [0.0] * (len(prompts[2]) - len(prompts[1]) - len(calls[1].tokens))
+            + [1.0] * len(calls[2].tokens)
+        )
+        expected_depths = [[0], [1]]
+    else:
+        first, merged, helper_datum = result.datums
+        sequence = prompts[0] + calls[0].tokens
+        assert first.model_input.to_ints() == sequence[:-1]
+        assert tokens(first, "target_tokens") == sequence[1:]
+        assert tokens(first, "mask") == [0.0] * (len(prompts[0]) - 1) + [1.0] * len(calls[0].tokens)
 
-    sequence = prompts[2] + calls[2].tokens
-    assert merged.model_input.to_ints() == sequence[:-1]
-    expected_mask = (
-        [0.0] * len(prompts[1])
-        + [1.0] * len(calls[1].tokens)
-        + [0.0] * (len(prompts[2]) - len(prompts[1]) - len(calls[1].tokens))
-        + [1.0] * len(calls[2].tokens)
-    )
+        sequence = prompts[2] + calls[2].tokens
+        assert merged.model_input.to_ints() == sequence[:-1]
+        expected_mask = (
+            [0.0] * len(prompts[1])
+            + [1.0] * len(calls[1].tokens)
+            + [0.0] * (len(prompts[2]) - len(prompts[1]) - len(calls[1].tokens))
+            + [1.0] * len(calls[2].tokens)
+        )
+        expected_depths = [[0], [0], [1]]
+
     assert tokens(merged, "mask") == expected_mask[1:]
     assert tokens(merged, "logprobs") == [-0.25 if m else 0.0 for m in expected_mask[1:]]
     assert tokens(merged, "advantages") == expected_mask[1:]  # reward 1.0 before group centering
@@ -107,7 +124,7 @@ def test_multi_turn_trace_becomes_prefix_merged_datums(gateway, sampler):
 
     sequence = helper_call.prompt.to_ints() + helper_call.tokens
     assert helper_datum.model_input.to_ints() == sequence[:-1]
-    assert [tokens(d, "traj_depth") for d in result.datums] == [[0], [0], [1]]
+    assert [tokens(d, "traj_depth") for d in result.datums] == expected_depths
     assert result.task_reward == 1.0 and result.task_reward_valid
     assert [(s.num_steps, s.is_root, s.reward) for s in result.trajectory_stats] == [(3, True, 1.0), (1, False, 1.0)]
 
@@ -155,8 +172,10 @@ def test_tagged_datums_name_the_agent_of_each_and_every_agent_of_the_tree(gatewa
             **options,
         )
 
+    prompts = [call.prompt.to_ints() for call in calls]
+    root_datums = 1 if prompts[1][: len(prompts[0]) + len(calls[0].tokens)] == prompts[0] + calls[0].tokens else 2
     tagged = converted(tag_datums=True)
-    assert tagged.datum_trajectories == ("root-trajectory", "root-trajectory", helper.trajectory_id)
+    assert tagged.datum_trajectories == ("root-trajectory",) * root_datums + (helper.trajectory_id,)
     assert tagged.agents == (
         AgentTag("root-trajectory", root.agent_id, "policy", None, 0, 1.0),
         AgentTag(helper.trajectory_id, helper.agent_id, "researcher", "root-trajectory", 1, 1.0),
@@ -206,7 +225,9 @@ def test_trace_links_agents_calls_and_outcome(gateway, sampler):
 
 @pytest.mark.parametrize("status", ["invalid", "error", "timeout", "cancelled"])
 def test_untrainable_outcomes_never_train_as_reward_zero(gateway, sampler, status):
-    _, _, interactions, _, _ = record_root_and_helper(gateway, sampler)
+    _, _, interactions, calls, _ = record_root_and_helper(gateway, sampler)
+    prompts = [call.prompt.to_ints() for call in calls]
+    expected_datums = 2 if prompts[1][: len(prompts[0]) + len(calls[0].tokens)] == prompts[0] + calls[0].tokens else 3
     collection = build_trajectory_collection(
         gateway.agents("rollout-7"), task=TASK, outcome=Outcome(status, reason="judge_unavailable")
     )
@@ -218,7 +239,7 @@ def test_untrainable_outcomes_never_train_as_reward_zero(gateway, sampler, statu
     result = get_train_data_for_trajectory_collection(
         trajectory_collection=collection.to_dict(), interactions=interactions, task_id=TASK.id, checkpoint_version=0
     )
-    assert result.datums == [] and result.num_policy_excluded_datums == 3
+    assert result.datums == [] and result.num_policy_excluded_datums == expected_datums
     assert not result.task_reward_valid
 
 

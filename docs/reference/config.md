@@ -189,6 +189,7 @@ entry's `package` registers.
 | `program` | str | `"single"` | The episode program (`@pt.program` name or `module:attr`). |
 | `program_options` | dict[str, Any] | `{}` | The program's options, checked against the options it declares when the config loads (`platoon program show NAME` lists them) and read by the program, parsed with its defaults, as `ep.options`; a program that declares none takes none. A named environment that sets its program may set them too, as the lowest layer of the entry's own, while the entry keeps that program. |
 | `harness_options` | dict[str, Any] | `{}` | The harness's options: a function harness reads them as `ctx.options`; a TOML spec checks them against its `[options]` table and renders them into its launch (`platoon harness show NAME` lists them). |
+| `harness_timeout_s` | float \| None | `null` | Optional override for a TOML harness spec's `timeout_s` ceiling (seconds): lets an entry raise or lower the harness cap (e.g. 7200 s for long-horizon science tasks on built-in `openhands@1.54.0.post1`) without forking the spec file. `None` keeps the spec's own `timeout_s`. |
 | `eval_overrides` | [EvalOverrides](#evaloverrides) | `EvalOverrides()` | What evaluation rollouts change (every split but `train`): `{harness_options: {...}, program_options: {...}}`, merged over the entry's own, key by key, and `workflow_config`, laid over the evaluation's settings. |
 | `agents` | [AgentTreeConfig](#agenttreeconfig) | `AgentTreeConfig()` | How the function harness's subagents run. |
 
@@ -560,6 +561,7 @@ writes its files, and the default sampling of its model calls.
 | `sampling_precedence` | "request" \| "config" | `"request"` | Which wins when a policy call sets its own sampling parameters. `request` (the default): the call's own. `config`: a policy call samples with inference_params' temperature, top_p and top_k, never with its own (the gateway's defaults stand in for those inference_params leaves unset); with inference_params' max_completion_tokens when set, else its own; and with its own seed and its own stop sequences, by which its harness parses the reply. `aux` and `judge` calls keep their own parameters either way, except the `aux` calls of a harness in a task sandbox, which sample as its policy calls. |
 | `extra` | dict[str, Any] | `{}` | Free-form settings for custom rollouts and harnesses. |
 | `judges` | bool | `true` | Run the model calls that judge agents rather than solve the task: verifier agents and the behavior judges beside them, parent-usage judges, and judge agents and calls. With false none run: a child its environment grades by verifier shares the episode's outcome instead, and a judge agent or call is refused. `platoon eval` sets it from `inference.judges`; a training config may not turn it off. |
+| `stop_on_truncation` | bool | `true` | Stop the rollout immediately and score 0 reward (without running the grader or nudging the harness) if any policy completion hits the completion token limit (`stop_reason == "length"`). The truncated completion is still recorded and remains trainable so the policy learns to avoid hitting the output token limit. |
 
 <a id="stragglerpolicy"></a>
 
@@ -882,10 +884,22 @@ long, and how each conversation is cut and which of its turns train.
 | Estimator | What it does | Options |
 |---|---|---|
 | `group` | The workflow's own credit, as an estimator: each member's datums centered on its baseline from the group's completed root rewards (the group mean, or with the entry's `leave_one_out_baseline` the leave-one-out mean), value for value. An entry without `credit` gets the same credit from the workflow itself. | none |
+| `maxrl` | Maximum-likelihood RL group credit: centers each completed member's reward on the group baseline (leave-one-out or group mean) and divides by `max(group_mean, min_mean)` when the group's mean reward is strictly positive (leaving advantages unscaled when the mean is non-positive). | [below](#maxrl-options) |
 | `keyed` | Each agent's rows centered on the mean reward of the group's agents that share its key, any of `task`, `policy`, `role` and `depth`: under `[task, role]` the root agents on the roots' mean and the subagents on the subagents'. An agent whose trajectory names spans trains each call of each of its scored spans on that span's reward less its baseline shared equally by its scored spans, and its other calls on nothing. Reads agents: the rollout workers tag each row with its agent. | [below](#keyed-options) |
 | `reverse_kl` | On-policy distillation: a frozen teacher (a `policies:` entry with `trainable: false`) scores every token the student sampled, and each action token's advantage is `-kl_coef * (student logprob - teacher logprob)`, plus `reward_coef` times the row's reward centered on its member's baseline. The teacher must share the student's tokenizer. | [below](#reverse-kl-options) |
 | `running` | Each scored agent's rows centered on running statistics of the groups that settled before it sampled, for groups of one rollout: `clip((reward - baseline) / scale)`, the baseline its stratum's decayed mean (the task's values of the `strata` columns) shrunk toward its parent stratum's, the scale a decayed root mean square, both read as they were at the version the agent sampled at, and a negative reward never above 0. Reads agents. | [below](#running-options) |
 | `roles` | Each role of an entry's agent trees credited by an estimator of its own, `by_role.<role>.credit` with its options, on a view of the group's agents of that role; a role it does not name trains nothing. Per role, an optional reverse KL term to a frozen policy, scored as `reverse_kl` scores, and an optional share of the advantage mass, held by a positive weight from decayed masses that move as groups settle. Reads agents; a run with an entry under it logs its steps' metrics by role. | [below](#roles-options) |
+
+<a id="maxrl-options"></a>
+
+### `maxrl`'s options
+
+`platoon.train.credit.maxrl.MaxRLOptions`: the keys of `credit_options` under `credit: maxrl`.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `min_mean` | float | `0.05` | Floor on the group's positive mean reward denominator, preventing huge scales on tiny partial rewards. |
+| `leave_one_out` | bool \| None | `null` | Whether to use leave-one-out baselines instead of the group mean (None: follow the entry's `leave_one_out_baseline` workflow setting). |
 
 <a id="keyed-options"></a>
 

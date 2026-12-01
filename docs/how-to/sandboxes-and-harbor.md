@@ -70,7 +70,9 @@ commands in a sandbox need a proxy, set its variables in the Harbor service's `e
 
 For workloads that need root capabilities inside a container (nested Docker, `iptables`, `strace`, `mount`, or user
 switching without `--fakeroot` / subordinate ids), Platoon also provides `provider: gvisor` (wrapping
-`hpc_sandbox.GvisorProvider`, requiring `runsc` on `PATH`). Standalone `gvisor` runs single sandboxes; for
+`hpc_sandbox.GvisorProvider`, requiring `runsc` on `PATH`). When `provider_options.images` is unset or `"sif"`,
+`platoon prepare` and `platoon harbor images build` build local SIF images into the Harbor cache automatically (while
+`enroot` / `oci` image backends stay registry-pulled). Standalone `gvisor` runs single sandboxes; for
 multi-container stacks with `privileged: true` or `cap_add` sidecars on HPC clusters, set `gvisor: true` (or a mapping
 of `GvisorProvider` options such as `{platform: systrap, net_raw: true}`) inside `singularity` or `enroot`
 `provider_options` to run privileged services in gVisor inside the pod.
@@ -220,12 +222,14 @@ configs](configs.md#2-build-on-it-with-extends)):
 | `tool_timeout_s` | 300 | The limit of one tool call (`bash`, `view`, `write`, `edit`, and the tools of the task's MCP servers) for harnesses that use the env's tools |
 | `verifier_timeout_multiplier` | 1.0 | Scales each task's `[verifier] timeout_sec` (default 600) |
 | `agent_timeout_multiplier` | 1.0 | Scales each task's `[agent] timeout_sec`, which bounds the harness ([below](#harness-timeouts-and-crashes)) and, without a rollout `timeout`, a rollout's deadline ([Run it](#4-run-it)) |
+| `agent_timeout_s` | none | Optional per-environment override (in seconds) for each task's `[agent] timeout_sec` before `agent_timeout_multiplier` is applied |
+| `prompt_filter` | none | Optional callable or `module:attr` that rewrites each task's prompt before the harness starts |
 | `reward` | `{primary: reward}` | The [reward contract](#rewards-the-reward-contract-and-log-classifiers): `{primary, components, range, check}`, a reward name, or a list of the names that may train |
 | `verifier_classifiers` | none | Verifier-log patterns that make an outcome `invalid`: a named set (`harbor-common`), `{pattern, kind}` tables, or a list of both |
 | `agent_user` | `refuse` | A task that sets `[agent].user` or `[verifier].user`: `refuse` it, `ignore` the user and run as the sandbox's own user (recorded in the outcome's `ignored_users`), or, since 0.5.0, `honor` it, running each phase as its user as Harbor does ([Users in task sandboxes](#users-in-task-sandboxes)) |
 | `verifier_user` | as `agent_user` | *Since 0.3.0.* What `[verifier].user` gets instead, when set: `refuse`, `ignore`, or `honor`, which runs the tests as that user, root among them ([Verifiers that run as root](#verifiers-that-run-as-root)) |
 | `verifier_provider_options` | none: `provider_options` | *Since 0.3.0.* The provider options of every separate verifier's sandbox, laid over `provider_options`, such as `{rootfs_layout: copy, fakeroot: true}` for verifiers that run as root |
-| `concurrent_tools` | none | Tools that may overlap other calls on the same sandbox (`bash`, `view`) |
+| `concurrent_tools` | none | Tools that may overlap other calls on the same sandbox (`bash`, `view`, or explicitly listed namespaced MCP tools such as `server__tool`) |
 | `queue_timeout_s` | 240 | How long a call or a grade waits for its turn before it is refused (`env_busy`) |
 | `close_timeout_s` | 30 | How long closing waits for calls in flight before it stops the sandbox |
 | `max_artifact_bytes` | 1 GiB | The largest artifact a separate verifier receives; a larger one is left out, and the tests decide what its absence means |
@@ -739,7 +743,7 @@ as not checked and do not fail the check.
 
 | Builder | How | Where |
 |---|---|---|
-| `oci` (default) | `singularity build --oci` runs the Dockerfile with rootless BuildKit, as a Docker build does: multi-stage builds, step flags, here-documents, and an `ADD` of a URL (verifying its `--checksum`) or of a git repository; its single squashfs layer is unpacked and rebuilt as a native SIF, and the image config's `ENV`, `WORKDIR`, `USER`, `ENTRYPOINT` and `CMD` go into the map. SingularityCE's BuildKit cannot load the frontend image a `# syntax=` directive names, and builds with its own Dockerfile frontend instead: a directive that names a 1.x release of Docker's (`# syntax=docker/dockerfile:1.7`) is left out, and one that names another frontend (labs, a third party's) is refused | SingularityCE 4.1 or later, `unsquashfs` (from squashfs-tools 4.4 or later to record the image's file owners, which users honored on hpc-sandbox need); the network, for base images and remote `ADD` sources |
+| `oci` (default) | `singularity build --oci` runs the Dockerfile with rootless BuildKit, as a Docker build does: multi-stage builds, step flags, here-documents, and an `ADD` of a URL (verifying its `--checksum`) or of a git repository; its single squashfs layer is unpacked and rebuilt as a native SIF, and the image config's `ENV`, `WORKDIR`, `USER`, `ENTRYPOINT` and `CMD` go into the map. On Apptainer sites (which lack `--oci`), Platoon falls back to rootless `podman build` → `podman save --format oci-archive` → `apptainer build` (automatically using gVisor `runsc` with `--runtime-flag=overlay2=none` when available so multi-stage builds and non-root `USER` steps succeed without `/etc/subuid`). SingularityCE's BuildKit cannot load the frontend image a `# syntax=` directive names, and builds with its own Dockerfile frontend instead: a directive that names a 1.x release of Docker's (`# syntax=docker/dockerfile:1.7`) is left out, and one that names another frontend (labs, a third party's) is refused | SingularityCE 4.1 or later (or Apptainer + rootless Podman), `unsquashfs` (from squashfs-tools 4.4 or later to record the image's file owners, which users honored on hpc-sandbox need); the network, for base images and remote `ADD` sources |
 | `def` | a translation to a `Bootstrap: docker` definition file built with `--fakeroot`, in which each `RUN` runs in a shell of its own that starts in the current `WORKDIR` and sees the `ARG` values, as in a Docker build; it refuses what it cannot translate faithfully (multi-stage builds, `ARG` without a default, `USER`, `SHELL`, step flags, here-documents, an `ADD` of a URL, a git repository or an archive), naming the `oci` builder. A definition file keeps none of the image's configuration, so the map records its base image's, from the registry, under what the Dockerfile sets (`CMD`, `ENTRYPOINT`, `EXPOSE`, ...) | Singularity or Apptainer with fakeroot; the network, for the base image's configuration |
 | `docker` | `docker build`, tagged `platoon-harbor:<key>` for the `docker` provider; with `--push REPO`, pushed and recorded by digest (enroot sites import that digest). The only builder that passes a sidecar's build arguments (compose's `build.args`): the others refuse an image that has any | Docker or Podman (`PLATOON_DOCKER=podman`) |
 
@@ -1124,7 +1128,8 @@ function harnesses, and CLI harnesses that take the environment's tools over MCP
   agent can reach: commands in `main` share the stack's network (on `process`, the host's loopback), so they can call
   any tool of a server directly, as they can run anything else there;
 - recorded with the agent's tool calls (`misc.tool_calls` of its trajectory);
-- in their turn with the other tools, one at a time (`concurrent_tools` names generic tools only), so none runs while
+- in their turn with the other tools, one at a time unless explicitly listed in `concurrent_tools` (which accepts both
+  generic tools and namespaced MCP tools like `server__tool`), so none runs while
   the task is graded; a call that fails, or gets no answer within `tool_timeout_s`, is an error result;
 - with their text cut as the generic tools' output is (30,000 characters), where every block but an image or audio is
   text (an embedded resource, a link or a block of a type MCP does not have as its JSON); an answer longer than 16 MiB

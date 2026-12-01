@@ -76,6 +76,10 @@ def _extra_allow() -> bool:
     try:
         import tinker
 
+        from platoon.gateway.core import tinker_uses_legacy_sample_response
+
+        if not tinker_uses_legacy_sample_response():
+            return True
         return tinker.types.SampleResponse.model_config.get("extra") == "allow"
     except Exception:
         return False
@@ -331,12 +335,11 @@ def _log_call(kind: str, goal: str = "") -> None:
 
 class _LoggingSampler:
     async def sample_async(self, *, prompt, sampling_params, num_samples):
-        import tinker
+        from platoon.testing import sample_response
 
         _log_call("model")
         await asyncio.sleep(0.02)
-        sequence = {"stop_reason": "stop", "tokens": [7, 8], "logprobs": [-0.1, -0.1]}
-        return tinker.types.SampleResponse.model_validate({"sequences": [sequence], "type": "sample"})
+        return sample_response([7, 8], logprob=-0.1)
 
     def sample(self, **kwargs):
         raise AssertionError("the gateway samples asynchronously")

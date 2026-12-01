@@ -62,6 +62,7 @@ from platoon.gateway.core import (
     ProviderContextWindowError,
     ProviderRecord,
     RenderRequest,
+    TruncationStopError,
     check_call_kind,
     generate_id,
 )
@@ -803,6 +804,10 @@ class HostedGateway(ModelGateway):
             raise agent.refuse_judge("A judge call")
         self._ensure_running()
         self._ensure_open(agent)
+        if kind == "policy" and agent.truncation_stopped:
+            raise TruncationStopError(
+                f"Agent {agent.agent_id} hit the completion token limit and was stopped (stop_on_truncation=True)"
+            )
 
     async def _send(
         self,

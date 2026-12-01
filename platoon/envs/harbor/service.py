@@ -86,6 +86,7 @@ from platoon.envs.harbor.tools import DEFAULT_COMMAND_TIMEOUT_S, TOOL_SPECS
 from platoon.envs.harbor.users import hook_users, nobody_problem, phase_users, root_problem, runs_image_user
 from platoon.envs.harbor.views import SessionUsers, root_view, session_users
 from platoon.envs.service import EnvNotPrepared, EnvSetupError, Outcome, PathOption, SessionNeeds
+from platoon.registry import import_from_string
 from platoon.sandbox import (
     Mount,
     Sandbox,
@@ -128,6 +129,7 @@ INIT_LOG = "/tmp/platoon-init/init.log"
 NODE_SCOPE_WAIT_S = 600.0
 _SCOPE_VARIABLE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 _REPORTED: set[tuple[str, str]] = set()  # hold-out reports logged by this process: (dataset, eval digest)
+_TASK_CONCURRENT_TOOL = re.compile(r"[A-Za-z_][A-Za-z0-9_]*__[A-Za-z0-9_]+")
 
 
 class HarborEnvironmentService:
@@ -262,6 +264,8 @@ class HarborEnvironmentService:
         reward: RewardContract | Mapping[str, Any] | Sequence[str] | str | None = None,
         verifier_classifiers: Any = None,
         agent_timeout_multiplier: float = 1.0,
+        agent_timeout_s: float | None = None,
+        prompt_filter: str | Callable[[str], str] | None = None,
         agent_user: AgentUserPolicy = "refuse",
         verifier_user: VerifierUserPolicy | None = None,
         verifier_provider_options: Mapping[str, Any] | None = None,
@@ -284,8 +288,17 @@ class HarborEnvironmentService:
         node_services: Mapping[str, Any] | None = None,
     ) -> None:
         concurrent = frozenset([concurrent_tools] if isinstance(concurrent_tools, str) else concurrent_tools)
-        if unknown := sorted(concurrent - {spec.name for spec in TOOL_SPECS}):
-            raise ValueError(f"concurrent_tools names unknown tools {unknown}; the tools are bash, view, write, edit")
+        # Task MCP tools are discovered only when the stack opens. Their
+        # namespaced names may be explicitly opted into the same concurrency
+        # gate as native tools; defaults and exclusive grading remain unchanged.
+        native_tools = {spec.name for spec in TOOL_SPECS}
+        if unknown := sorted(
+            name for name in concurrent if name not in native_tools and not _TASK_CONCURRENT_TOOL.fullmatch(name)
+        ):
+            raise ValueError(
+                f"concurrent_tools names unknown tools {unknown}; expected bash, view, write, edit "
+                "or a namespaced task MCP tool (server__tool)"
+            )
         if not close_timeout_s > 0:
             raise ValueError("close_timeout_s must be positive")
         if isinstance(max_artifact_bytes, bool) or not isinstance(max_artifact_bytes, int) or max_artifact_bytes < 1:
@@ -308,6 +321,14 @@ class HarborEnvironmentService:
             number = isinstance(value, int | float) and not isinstance(value, bool)
             if not (number and math.isfinite(value) and value > 0):
                 raise ValueError(f"{option} must be a positive number, got {value!r}")
+        if agent_timeout_s is not None:
+            number = isinstance(agent_timeout_s, int | float) and not isinstance(agent_timeout_s, bool)
+            if not (number and math.isfinite(agent_timeout_s) and agent_timeout_s > 0):
+                raise ValueError(f"agent_timeout_s must be a positive number or None, got {agent_timeout_s!r}")
+        if isinstance(prompt_filter, str):
+            prompt_filter = import_from_string(prompt_filter)
+        if prompt_filter is not None and not callable(prompt_filter):
+            raise ValueError(f"prompt_filter must be a callable or a module:attr reference, got {prompt_filter!r}")
         for option, value, allowed in (
             ("stacks", stacks, STACK_POLICIES),
             ("network_policy", network_policy, NETWORK_POLICIES),
@@ -346,6 +367,8 @@ class HarborEnvironmentService:
         self._holdout_split: HoldoutSplit | None = None
         self.verifier_classifiers = classifier_list(verifier_classifiers)
         self.agent_timeout_multiplier = float(agent_timeout_multiplier)
+        self._agent_timeout_s: float | None = None if agent_timeout_s is None else float(agent_timeout_s)
+        self.prompt_filter: Callable[[str], str] | None = prompt_filter
         self.agent_user: AgentUserPolicy = agent_user
         self.verifier_user: VerifierUserPolicy | None = verifier_user
         self.concurrent_tools = concurrent
@@ -400,6 +423,12 @@ class HarborEnvironmentService:
         """The sandbox provider's name, as the entry names it (``singularity``, ``docker``, ``module:Class``)."""
 
         return self._provider_name()
+
+    @property
+    def provider_options(self) -> dict[str, Any]:
+        """A copy of the entry's ``provider_options`` mapping."""
+
+        return dict(self._provider_options)
 
     @property
     def task_images(self) -> TaskImages:
@@ -1179,13 +1208,24 @@ class HarborEnvironmentService:
 
     async def get_task(self, task_id: str) -> Task:
         if self._locked is None:
-            return self._lookup(task_id).to_task(task_id)
-        try:  # a task the lock does not list, refuses, or whose cache entry does not match: a config error
             task = self._lookup(task_id).to_task(task_id)
-            task.misc.setdefault(HARBOR_MISC_KEY, {}).update(self._locked.task_misc(task_id))
-        except (KeyError, ValueError) as exc:
-            raise EnvSetupError("env_config", str(exc)) from exc
+        else:
+            try:  # a task the lock does not list, refuses, or whose cache entry does not match: a config error
+                task = self._lookup(task_id).to_task(task_id)
+                task.misc.setdefault(HARBOR_MISC_KEY, {}).update(self._locked.task_misc(task_id))
+            except (KeyError, ValueError) as exc:
+                raise EnvSetupError("env_config", str(exc)) from exc
+        if self.prompt_filter is not None and task.goal is not None:
+            task = replace(task, goal=self.prompt_filter(task.goal))
         return task
+
+    def resolve_agent_timeout_s(self, task_timeout_s: float | None) -> float | None:
+        """Resolve a task's effective agent timeout from ``agent_timeout_s`` (when set) or ``task_timeout_s``."""
+
+        base = self._agent_timeout_s if self._agent_timeout_s is not None else task_timeout_s
+        if base is None:
+            return None
+        return base * self.agent_timeout_multiplier
 
     def agent_timeout_s(self, task_id: str) -> float | None:
         """The task's own time limit for its agent: ``[agent].timeout_sec`` times ``agent_timeout_multiplier``, as
@@ -1243,7 +1283,7 @@ class HarborEnvironmentService:
         hooks = sum(hook.timeout_s for hook in harbor_task.collect)
         verifier = harbor_task.verifier_timeout_s * self.verifier_timeout_multiplier
         overhead = start + hooks + verifier + _GRADING_ALLOWANCE_S + self.close_timeout_s
-        limits = (None if agent is None else agent * self.agent_timeout_multiplier, overhead)
+        limits = (self.resolve_agent_timeout_s(agent), overhead)
         self._task_limits[task_id] = limits
         return limits
 

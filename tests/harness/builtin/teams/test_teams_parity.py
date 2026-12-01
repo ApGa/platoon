@@ -329,12 +329,15 @@ def test_a_mesh_is_centred_on_its_zero_call_root(proven):
         assert (root.is_root, root.num_steps, root.num_datums) == (True, 0, 0)
         assert (result.task_reward, result.task_reward_valid) == (reward, True)
         assert [stats.reward for stats in result.trajectory_stats] == [reward] * 3
-    assert [(depth, start) for run in runs for _, _, depth, start, _ in shape(run)["datums"]] == [
-        (1, 1.0),
-        (1, 0.0),
-    ] * 2
+    # tinker-cookbook >= 0.5 renders tool-call history without a spurious leading newline, so a peer's two turns
+    # prefix-merge into one datum [(1, 1.0)]; older releases split them into [(1, 1.0), (1, 0.0)].
+    datums_by_run = [[(depth, start) for _, _, depth, start, _ in shape(run)["datums"]] for run in runs]
+    assert datums_by_run in (
+        [[(1, 1.0)], [(1, 1.0)]],
+        [[(1, 1.0), (1, 0.0)], [(1, 1.0), (1, 0.0)]],
+    )
     assert group["trajectories"] == [0.5, -0.5]
-    assert group["weights"] == [1.0] * 4
+    assert group["weights"] == [1.0] * sum(len(d) for d in datums_by_run)
     # What `credit: keyed` keys each agent by and centres: its role, depth and reward.
     tags = [[(tag.role, tag.depth, tag.reward) for tag in result.agents] for result in results]
     assert tags == [[("policy", 0, reward), ("alpha", 1, reward), ("beta", 1, reward)] for reward in (1.0, 0.0)]

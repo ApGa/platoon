@@ -318,6 +318,10 @@ def test_the_singularity_provider_builds_with_def_where_its_runtime_is_apptainer
     builders._runtime_is_apptainer.cache_clear()
     try:
         assert provider_builder("singularity") == builder
+        assert provider_builder("gvisor") == builder
+        assert provider_builder("gvisor", {"images": "sif"}) == builder
+        assert provider_builder("gvisor", {"images": "enroot"}) is None
+        assert provider_builder("gvisor", {"images": "oci"}) is None
     finally:
         builders._runtime_is_apptainer.cache_clear()
     assert (provider_builder("docker"), provider_builder("enroot"), provider_builder("process")) == (

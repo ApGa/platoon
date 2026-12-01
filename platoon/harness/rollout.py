@@ -290,6 +290,7 @@ async def run_harness_rollout(
             role=root_role_of(route),
         )
         set_judges(root, config)
+        set_stop_on_truncation(root, config)
         # MCP tool plane: a spec with [mcp] enabled gets the env session's tools at the root's MCP endpoint.
         mcp_url = gateway.serve_tools(root, session) if spec.mcp.enabled else None
         outcome, result, placement = await _run_and_grade(
@@ -347,6 +348,7 @@ async def _run_function_rollout(
         )
         root.max_steps = task.max_steps if task.max_steps is not None else config.max_steps
         set_judges(root, config)
+        set_stop_on_truncation(root, config)
         runtime = InlineRuntime(
             gateway=model_gateway,
             base_url=base_url,
@@ -482,7 +484,7 @@ async def _run_and_grade(
     gateway step budget its ``aux`` calls too, which the budget does not count.
     """
 
-    from platoon.harness.inline import agent_timeout, crash_outcome
+    from platoon.harness.inline import agent_timeout, crash_outcome, truncation_outcome
 
     setup = setup or HarnessSetup()
     placement = route.placement
@@ -502,6 +504,7 @@ async def _run_and_grade(
             placement=placement,
             builtins=route.builtins,
             timeout_s=agent_timeout(config, session),
+            harness_timeout_s=route.harness_timeout_s,
             max_steps=max_steps,
             mcp_url=mcp_url,
             toolchain=setup.toolchain_path(placement),
@@ -515,6 +518,8 @@ async def _run_and_grade(
     except Exception as exc:
         logger.exception("harness %s failed to run", spec.ref)
         return Outcome.infra(f"unexpected:{type(exc).__name__}", reason=str(exc)), None, placement
+    if getattr(root, "truncation_stopped", False):
+        return truncation_outcome(), result, placement
     if result.timed_out:
         if route.on_harness_exit.timeout == "grade":
             return await _grade(session, reason="agent_timeout"), result, placement
@@ -594,3 +599,10 @@ def set_judges(root: Any, config: RolloutConfig) -> None:
 
     if hasattr(root, "judges"):
         root.judges = bool(getattr(config, "judges", True))
+
+
+def set_stop_on_truncation(root: Any, config: RolloutConfig) -> None:
+    """Give the root agent the rollout's ``stop_on_truncation`` setting, which non-judge subagents inherit."""
+
+    if hasattr(root, "stop_on_truncation"):
+        root.stop_on_truncation = bool(getattr(config, "stop_on_truncation", True))
