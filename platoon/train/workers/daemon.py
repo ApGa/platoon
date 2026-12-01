@@ -29,6 +29,7 @@ import os
 import pickle
 import signal
 import socket
+import threading
 from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any
@@ -146,6 +147,7 @@ class WorkerDaemon:
         self._active_runs: set[asyncio.Task[Any]] = set()
         self._in_flight = 0
         self._published_versions: dict[str | None, int] = {}
+        self._binding_lock = threading.Lock()
 
     @property
     def bound_port(self) -> int:
@@ -244,14 +246,15 @@ class WorkerDaemon:
             return self._supervisor
 
     def _publish_binding_local(self, policy: str | None, version: int, blob: bytes) -> None:
-        if version <= self._published_versions.get(policy, -1):
-            return
-        from platoon.train.workers.binding import publish_binding
+        with self._binding_lock:
+            if version <= self._published_versions.get(policy, -1):
+                return
+            from platoon.train.workers.binding import publish_binding
 
-        client = pickle.loads(blob)
-        path = binding_path(self.scratch_dir, policy)
-        publish_binding(client, version, path)
-        self._published_versions[policy] = version
+            client = pickle.loads(blob)
+            path = binding_path(self.scratch_dir, policy)
+            publish_binding(client, version, path)
+            self._published_versions[policy] = version
 
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         enable_tcp_keepalive(writer)
