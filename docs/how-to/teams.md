@@ -17,7 +17,7 @@ platoon-harness's own documentation covers the rest of a team:
 pip install 'platoon[tinker,ors,platoon-harness]'
 ```
 
-The `platoon-harness` extra installs platoon-harness's SDK, 0.1 (`platoon-harness>=0.1,<0.2`). Without it, the
+The `platoon-harness` extra installs platoon-harness's SDK, 0.2 (`platoon-harness>=0.2,<0.3`). Without it, the
 harness and the program are still listed, and naming either fails with the install command.
 
 Each host that runs rollouts also needs:
@@ -114,6 +114,17 @@ Each crafter that another spawns runs as a platoon subagent, graded on its own t
   reads spans; a run that trains several policies credits an entry that names none with keyed. In a run of one
   policy, an entry that names none passes `platoon config validate` but stops the run at its first training group,
   so name `credit: keyed` there.
+- **`harness_options.toolchain`** (optional) runs the team session **inside the task sandbox** (`Gateway.in_environment=True`,
+  with `Gateway.environment_path` set to the task image's original `PATH`) so each agent keeps its own coding tools
+  (OpenHands' terminal/file editor/task tracker, pi's default tools) while still launching sealed against platoon's
+  model gateway. Give either an absolute directory path or a named toolchain under the toolchain root holding Python,
+  `platoon-harness>=0.2,<0.3`, the team's harnesses, and their read-only build conformance results in
+  `<toolchain>/conformance/<driver>.json` (RFC 0083). Set `placement: task_sandbox` to require sandbox execution (or
+  leave `placement: auto` on a sandboxed service like Harbor). Non-entry members are minted over HTTP, every agent runs
+  with `policy_only=True`, and the session archive is imported back into `PLATOON_HARNESS_HOME` on the host for
+  grading, reward producers and finalization (requiring neither `bash` nor `tar` in the task image).
+- **`harness_options.memory_mb`** (optional, default `2048`) adds memory headroom to the task sandbox when running a
+  team in the environment.
 - **The root.** A team that starts one agent runs it on the root's own endpoint, and it trains on the environment's
   grade. A team that starts several runs under a root that makes no model call, and mints every agent.
 - **The step budget** is the gateway's: each agent's `policy` calls past its `max_steps` get a stop, are never
@@ -151,8 +162,10 @@ The session holds no key, and its view link acts on nothing.
 - A role trains only on a harness that launches sealed and has a conformance result kept on the host: pi, OpenHands,
   or a wire program that declares a sealed launch. Codex, Claude Code, OpenCode, an ACP agent and one-shot commands
   are refused when the session starts.
-- A trainable agent's harness runs with none of its own tools: only platoon-harness's team tools and the
-  environment's tools, such as Harbor's `bash`.
+- On the host (`placement: local`, or without `harness_options.toolchain`), a trainable agent's harness runs with none of
+  its own tools: only platoon-harness's team tools and the environment's tools, such as Harbor's `bash`. Inside a task
+  sandbox (`harness_options.toolchain`), drivers that declare `Capabilities.in_environment` (OpenHands, pi, scripted)
+  keep their own tools and act directly on the sandbox's working directory.
 - A role on `harness = "openhands"` runs OpenHands through platoon-harness, not through platoon's own `openhands`
   harness.
 - `harness: platoon-harness` runs only under `program: platoon-harness`: under another program, every rollout ends

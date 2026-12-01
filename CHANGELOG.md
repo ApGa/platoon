@@ -8,6 +8,16 @@ release, require a range such as `platoon[tinker,ors]>=0.6,<0.7`.
 
 ### New features
 
+- **In-environment `platoon-harness` team sessions (`platoon-harness>=0.2,<0.3`, RFC 0082 & RFC 0083).** Upgraded the
+  `platoon-harness` extra to `>=0.2,<0.3` and added `harness_options.toolchain` (plus optional `memory_mb`) on
+  `harness: platoon-harness` / `program: platoon-harness` so a team can run its entire session inside a task sandbox
+  (`placement: task_sandbox`, or `placement: auto` on a sandboxed service like Harbor). Each agent launches with
+  `Gateway.in_environment=True` and `Gateway.environment_path` set to the task image's original `PATH`, keeping each
+  harness's native coding tools (OpenHands, pi, scripted) while remaining sealed to Platoon's gateway, supporting
+  `network: none` Unix-socket gateway routes, portable read-only toolchain conformance results
+  (`<toolchain>/conformance/<driver>.json`), `policy_only` enforcement across root and minted members, and importing
+  the session record back to `PLATOON_HARNESS_HOME` on the host without requiring `bash` or `tar` in the task image.
+
 - **Harbor network policies (`network_mode` / `allowed_hosts`), rootless host-side `EgressProxy`, and declarative
   `environments[].web_guard`.** Harbor tasks can now declare `network_mode` (`"no-network"`, `"public"`, or
   `"allowlist"`) and `allowed_hosts` across `[environment]`, `[agent]`, `[verifier]`, and `[verifier.environment]`
