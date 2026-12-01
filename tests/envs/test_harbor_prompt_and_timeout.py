@@ -103,17 +103,17 @@ def test_harness_timeout_s_config_route_and_deadline(tmp_path: Path):
         with pytest.raises(ValueError, match="harness_timeout_s"):
             EnvironmentConfig(name="sci", service="harbor", harness_timeout_s=bad)  # type: ignore[arg-type]
 
-    default_task = EnvironmentRoute(name="sci", harness="openhands@1.54.0.post1").attach(Task(id="t1"))
+    default_task = EnvironmentRoute(name="sci", harness="openhands").attach(Task(id="t1"))
     assert "harness_timeout_s" not in default_task.misc[ROUTE_MISC_KEY]
     assert EnvironmentRoute.of_task(default_task).harness_timeout_s is None
 
-    # Raise openhands@1.54.0.post1 (spec.timeout_s = 3600) to 7200 on a 7200s task
+    # Raise openhands (spec.timeout_s = 3600) to 7200 on a 7200s task
     long_task = _make_task(tmp_path, "long_sci", agent_timeout=14400.0)
     base_route = EnvironmentRoute(
         name="sci",
         service="harbor",
         service_kwargs={"task_dirs": [str(long_task)], "provider": "process", "agent_timeout_s": 7200},
-        harness="openhands@1.54.0.post1",
+        harness="openhands",
     )
     assert harness_time_limit_s(base_route.attach(Task(id="long_sci")), HARNESS_ROLLOUT) == 3600.0
 
@@ -121,7 +121,7 @@ def test_harness_timeout_s_config_route_and_deadline(tmp_path: Path):
         name="sci",
         service="harbor",
         service_kwargs={"task_dirs": [str(long_task)], "provider": "process", "agent_timeout_s": 7200},
-        harness="openhands@1.54.0.post1",
+        harness="openhands",
         harness_timeout_s=7200,
     )
     attached = raised_route.attach(Task(id="long_sci"))
