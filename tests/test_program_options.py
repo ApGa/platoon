@@ -665,6 +665,7 @@ def test_a_route_whose_entry_sets_no_program_options_travels_as_it_did_before():
     expected = asdict(route)
     del expected["program_options"]
     del expected["agents"]["root_role"]
+    del expected["web_guard"]
     assert pickle.dumps(payload) == pickle.dumps(expected)
     unrouted = EnvironmentRoute.of_task(EnvironmentRoute(name="e").attach(Task(id="t")))
     assert unrouted is not None and unrouted.program_options == {}

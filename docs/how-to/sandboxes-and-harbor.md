@@ -365,6 +365,9 @@ through an internal localhost forwarder to a read-only bind-mounted Unix socket)
 - **Live phase switching**: updates the active policy on the shared proxy between agent and verifier phases when
   grading runs inside the same sandbox, and records allowed/denied counts plus denied hosts in
   `outcome.metadata["egress"]` (and `verifier_egress`).
+- **Upstream proxy chaining**: honors host `HTTP_PROXY`, `HTTPS_PROXY`, and `NO_PROXY` environment variables (or an
+  explicit `upstream_proxy` URL) so compute nodes in proxy-only HPC enclaves can still reach allowed public hosts
+  while keeping local host-policy, Host-header, and TLS SNI enforcement intact before dialing upstream.
 
 On `gvisor`, `GvisorProvider` defaults `host_uds="open"` so `network="none"` sandboxes can connect to both the
 gateway and egress Unix sockets without opening host networking.

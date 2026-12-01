@@ -99,7 +99,7 @@ def test_web_guard_host_and_false_positive_exclusions() -> None:
     fp_traj = _make_trajectory(
         steps=[
             _tool_step("c1", "bash", {"command": "ls /testbed/vendor/github.com/pkg/foo"}),
-            _tool_step("c2", "bash", {"command": 'echo \'<root xmlns="http://github.com/ns"/>\''}),
+            _tool_step("c2", "bash", {"command": "echo '<root xmlns=\"http://github.com/ns\"/>'"}),
             _tool_step("c3", "write", {"path": "README.md", "content": "See https://arxiv.org/abs/2401.00001"}),
         ]
     )

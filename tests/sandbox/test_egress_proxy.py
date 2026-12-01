@@ -407,4 +407,3 @@ async def test_egress_proxy_chains_through_upstream_http_proxy_and_still_blocks(
     finally:
         upstream_server.close()
         await upstream_server.wait_closed()
-

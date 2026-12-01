@@ -624,9 +624,7 @@ class EgressProxy:
         assert last_error is not None
         raise last_error
 
-    async def _dial_upstream_proxy(
-        self, upstream: _UpstreamProxy
-    ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+    async def _dial_upstream_proxy(self, upstream: _UpstreamProxy) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
         """Open a TCP connection to a configured upstream HTTP proxy."""
 
         return await asyncio.wait_for(

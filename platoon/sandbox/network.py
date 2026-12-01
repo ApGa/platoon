@@ -148,9 +148,7 @@ def normalize_host_entry(raw: str, *, field_name: str = "allowed_hosts") -> str:
     return host
 
 
-def normalize_host_entries(
-    hosts: Sequence[str] | None, *, field_name: str = "allowed_hosts"
-) -> tuple[str, ...]:
+def normalize_host_entries(hosts: Sequence[str] | None, *, field_name: str = "allowed_hosts") -> tuple[str, ...]:
     """Validate, normalize, and deduplicate a sequence of host policy entries, preserving order."""
 
     if not hosts:

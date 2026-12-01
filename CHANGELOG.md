@@ -18,7 +18,8 @@ release, require a range such as `platoon[tinker,ors]>=0.6,<0.7`.
   `blocked_hosts` / `blocked_hosts_files`), Platoon runs sandboxes with `network="none"` and routes outbound
   HTTP/HTTPS through a host-side rootless async `EgressProxy` (`platoon.sandbox.egress`) over
   `SandboxSpec.upstreams["egress"]` with TLS ClientHello SNI verification, SSRF/loopback/private-IP blocking,
-  default-deny wildcard/exact host matching, and live phase switching between agent and verifier phases;
+  default-deny wildcard/exact host matching, upstream `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY` proxy chaining for
+  proxy-only HPC enclaves, and live phase switching between agent and verifier phases;
   `GvisorProvider` defaults `host_uds="open"` so `network="none"` gVisor sandboxes can reach the gateway and egress
   Unix sockets. As defense-in-depth, `environments[].web_guard` (`platoon.guards.web_guard`) declaratively checks
   runtime egress denials and agent tool-call actions (never chain-of-thought text) for blocked hosts, reward tampering,
