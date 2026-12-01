@@ -46,6 +46,7 @@
     "sampling_precedence": "request",
     "skip_subagent_reward_computation": false,
     "step_timeout": 300,
+    "stop_on_truncation": true,
     "timeout": null,
     "train": true,
     "verbose": true

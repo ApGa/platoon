@@ -28,6 +28,7 @@ ignore cancellation, or run in threads of their own, from calling on.
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import inspect
 import json
 import logging
@@ -103,6 +104,8 @@ MAX_BUDGET_STOPS = 8
 BUDGET_STOP_PREFIX = "platoon-budget-"
 # ``AgentSession.misc`` key (and so trajectory misc key) of an agent's gateway step budget.
 BUDGET_MISC_KEY = "budget"
+# ``AgentSession.misc`` key (and so trajectory misc key) when ``stop_on_truncation`` ended the agent.
+TRUNCATION_STOP_MISC_KEY = "truncation_stop"
 # Agents one rollout may mint over HTTP (``POST /v1/platoon/agents``): model code in a sandbox can read an agent key,
 # so minting is capped.  ``PLATOON_MAX_MINTED_AGENTS`` sets another default for a process.
 DEFAULT_MAX_MINTED_AGENTS = 64
@@ -111,16 +114,29 @@ MAX_MINTED_AGENTS_ENV = "PLATOON_MAX_MINTED_AGENTS"
 _MESSAGE_ROLES: tuple[MessageRole, ...] = ("assistant", "user", "system", "tool", "function")
 
 
+def tinker_uses_legacy_sample_response() -> bool:
+    """Whether the installed ``tinker`` SDK uses Pydantic JSON ``SampleResponse`` (0.16.x) without protobuf.
+
+    Newer Tinker SDKs (>=0.36 / 0.40+) decode ``SampleResponse`` via protobuf and dispatch on exact class identity
+    (``model_cls is SampleResponse``), and in 0.40+ ``SampleResponse`` is a dataclass rather than a Pydantic model.
+    On those SDKs, clean R3 resolves routing server-side by ``(tenant, tokens)`` without patching ``SampleResponse``.
+    """
+    base_response = tinker.types.sample_response.SampleResponse
+    return hasattr(base_response, "model_config") and importlib.util.find_spec("tinker.proto") is None
+
+
 def patch_tinker_sample_response_extra_allow() -> None:
-    """Rebind ``tinker.types.SampleResponse``/``SampledSequence`` to ``extra="allow"`` subclasses.
+    """Rebind ``tinker.types.SampleResponse``/``SampledSequence`` to ``extra="allow"`` subclasses on legacy SDKs.
 
     tinker 0.16.1 response models use ``extra="ignore"`` (``tinker/_models.py``), which drops the per-sequence
-    ``routing_id`` that a server with rollout routing replay (R3) sends.  ``SamplingClient._sample_async_impl``
-    resolves ``types.SampleResponse`` at call time, so rebinding the module attributes before any sampling client
-    exists is enough: ``getattr(seq, "routing_id", None)`` then works on every sampled sequence.
-    Idempotent.  Subprocess sampling (``TINKER_SUBPROCESS_SAMPLING``) would run the sidecar without this
-    patch, so it must be unset.
+    ``routing_id`` that a legacy JSON R3 server sends.  ``SamplingClient._sample_async_impl`` resolves
+    ``types.SampleResponse`` at call time, so rebinding the module attributes before any sampling client exists is
+    enough: ``getattr(seq, "routing_id", None)`` then works on every sampled sequence.  Idempotent.  On protobuf
+    Tinker SDKs (>=0.36 / 0.40+), this is a no-op so ``tinker.proto.response_conv`` keeps matching ``SampleResponse``
+    by class identity and clean R3 uses server-side token lookup.
     """
+    if not tinker_uses_legacy_sample_response():
+        return
     subprocess_sampling = os.environ.get("TINKER_SUBPROCESS_SAMPLING", "").strip().lower()
     assert subprocess_sampling in ("", "0", "false", "no"), (
         "TINKER_SUBPROCESS_SAMPLING must be unset: the sampling sidecar would not carry the extra='allow' "
@@ -270,6 +286,11 @@ class AgentLimitError(GatewayError, ValueError):
     its step budget was spent.  Transports answer it as an invalid request (HTTP 400)."""
 
 
+class TruncationStopError(AgentLimitError):
+    """A policy call stopped because the agent hit its completion token limit (``stop_reason == "length"``) under
+    ``stop_on_truncation``.  Transports answer it as an invalid request (HTTP 400) without counting a gateway error."""
+
+
 class CallKindRefusedError(GatewayError, ValueError):
     """A call of a kind its agent may not make (``AgentSession.check_kind``): a ``judge`` call of an agent whose key
     code the policy runs can read (``AgentSession.policy_only``), or an ``aux`` call of such an agent while a call cap
@@ -397,18 +418,43 @@ def to_cookbook_tool_specs(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return specs
 
 
+def _is_parse_success(result: Any) -> bool:
+    """Whether ``Renderer.parse_response`` reported a clean termination.
+
+    tinker-cookbook <0.4 returns a ``bool``; >=0.4 returns ``ParseTermination`` (a ``StrEnum`` whose ``MALFORMED``
+    member is a non-empty string and therefore truthy under ``bool(...)``).
+    """
+    if hasattr(result, "is_clean"):
+        return bool(result.is_clean)
+    return bool(result)
+
+
 def to_cookbook_messages(messages: Sequence[Mapping[str, Any]]) -> list[Message]:
     """OpenAI-shaped messages -> the shape tinker_cookbook renderers index directly.
 
     Cookbook renderers concatenate ``message["content"]``, read tool calls as ``tool_call.function.name``
-    attributes, and render a ``tool_calls`` key even when it is empty.  So ``None`` content becomes ``""``,
-    tool-call dicts become cookbook ``ToolCall`` objects, and an empty ``tool_calls`` is dropped.
+    attributes, read assistant reasoning from ``{"type": "thinking", "thinking": ...}`` content parts, and render
+    a ``tool_calls`` key even when it is empty.  So ``None`` content becomes ``""``, assistant ``reasoning_content``
+    is folded into a leading thinking part (when not already present), tool-call dicts become cookbook ``ToolCall``
+    objects, and an empty ``tool_calls`` is dropped.
     """
     converted: list[Message] = []
     for message in messages:
         normalized = dict(message)
         if normalized.get("content") is None:
             normalized["content"] = ""
+        reasoning = normalized.pop("reasoning_content", None)
+        if normalized.get("role") == "assistant" and isinstance(reasoning, str) and reasoning:
+            content = normalized["content"]
+            if isinstance(content, list):
+                has_thinking = any(isinstance(part, Mapping) and part.get("type") == "thinking" for part in content)
+                if not has_thinking:
+                    normalized["content"] = [{"type": "thinking", "thinking": reasoning}, *content]
+            else:
+                parts: list[dict[str, Any]] = [{"type": "thinking", "thinking": reasoning}]
+                if content:
+                    parts.append({"type": "text", "text": str(content)})
+                normalized["content"] = parts
         tool_calls = normalized.pop("tool_calls", None)
         if tool_calls:
             normalized["tool_calls"] = [_to_cookbook_tool_call(tool_call) for tool_call in tool_calls]
@@ -969,6 +1015,19 @@ class AgentSession:
     # Whether judges run (the rollout's ``judges``, inherited): False refuses this agent's ``judge`` calls and
     # ``judge``-role children with JudgesOffError, and turns off the verifiers of its children.
     judges: bool = True
+    # Whether a policy completion with ``stop_reason == "length"`` immediately stops this agent (sets
+    # ``truncation_stopped``, fires ``stop_event``, refuses further policy calls, and scores 0 without grading).
+    stop_on_truncation: bool = False
+    truncation_stopped: bool = False
+    stop_event: asyncio.Event | None = field(default=None, repr=False)
+
+    def ensure_stop_event(self) -> asyncio.Event:
+        """Return an ``asyncio.Event`` that is set as soon as this agent is stopped early (e.g. on truncation)."""
+        if self.stop_event is None:
+            self.stop_event = asyncio.Event()
+        if self.truncation_stopped:
+            self.stop_event.set()
+        return self.stop_event
 
     @property
     def api_key(self) -> str:
@@ -1039,6 +1098,11 @@ class AgentSession:
         if kind == "policy":
             self.policy_calls += 1
             self.call_tally.recorded += 1
+            if self.stop_on_truncation and response.stop_reason == "length":
+                self.truncation_stopped = True
+                self.misc[TRUNCATION_STOP_MISC_KEY] = {"stopped": True, "call_id": response.call_id}
+                if self.stop_event is not None:
+                    self.stop_event.set()
         timing = response.timing
         if self.timeline is not None and timing is not None:
             self.timeline.record(
@@ -1220,7 +1284,11 @@ class ModelGateway:
         are logged and ignored; the shared renderer is never mutated.
         """
         request = request or RenderRequest()
-        render_kwargs: dict[str, Any] = {}
+        render_kwargs: dict[str, Any] = {
+            k: v
+            for k, v in (getattr(self.renderer, "_platoon_default_render_kwargs", None) or {}).items()
+            if k in self._build_prompt_params
+        }
         if request.render_kwargs:
             unsupported = [k for k in request.render_kwargs if k not in self._build_prompt_params]
             if unsupported:
@@ -1361,7 +1429,8 @@ class ModelGateway:
             parse_kwargs["tools"] = request.tools
         if "prompt" in self._parse_response_params:
             parse_kwargs["prompt"] = prompt
-        parsed, parse_success = self.renderer.parse_response(sequence.tokens, **parse_kwargs)
+        parsed, raw_parse_success = self.renderer.parse_response(sequence.tokens, **parse_kwargs)
+        parse_success = _is_parse_success(raw_parse_success)
         content, thinking = split_message_content(parsed.get("content"))
         unparsed = list(parsed.get("unparsed_tool_calls") or [])
         if unparsed:
@@ -1418,7 +1487,9 @@ class ModelGateway:
 
     def decode_tokens(self, tokens: Sequence[int]) -> list[str]:
         """Each token decoded on its own (per-token logprob entries)."""
-        return self.tokenizer.batch_decode([[token] for token in tokens])
+        if hasattr(self.tokenizer, "batch_decode"):
+            return self.tokenizer.batch_decode([[token] for token in tokens])
+        return [self.tokenizer.decode([token]) for token in tokens]
 
     # ------------------------------------------------------------------ agents
 
@@ -1439,6 +1510,10 @@ class ModelGateway:
             raise agent.refuse_judge("A judge call")
         self._ensure_running()
         self._ensure_open(agent)
+        if kind == "policy" and agent.truncation_stopped:
+            raise TruncationStopError(
+                f"Agent {agent.agent_id} hit the completion token limit and was stopped (stop_on_truncation=True)"
+            )
         runtime = self.runtime(agent.policy)
         if isinstance(request, PreparedCall):
             call = request
@@ -1600,6 +1675,7 @@ class ModelGateway:
             access=access,
         )
         child.tools = parent.tools
+        child.stop_on_truncation = parent.stop_on_truncation and role != JUDGE_ROLE
         return child
 
     def mint_subagent(self, parent: AgentSession, *, role: str, goal: str | None = None) -> AgentSession:

@@ -4,6 +4,7 @@ records."""
 from __future__ import annotations
 
 import enum
+import importlib.metadata
 import json
 import re
 import subprocess
@@ -935,7 +936,7 @@ def test_a_run_record_holds_the_resolved_config_and_the_lock(tmp_path):
         "platoon_harness",
     }
     assert lock["versions"]["platoon"]  # from pyproject when platoon is not installed
-    assert lock["versions"]["tinker"] == "0.16.1"
+    assert lock["versions"]["tinker"] == importlib.metadata.version("tinker")
     assert set(lock["commits"]) <= set(lock["versions"])
     head = subprocess.run(["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"], capture_output=True, text=True)
     assert lock["platoon_git_sha"] == (head.stdout.strip() if head.returncode == 0 else None)

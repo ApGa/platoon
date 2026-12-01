@@ -112,10 +112,10 @@ DigestResolver = Callable[[str], str | None]
 ConfigResolver = Callable[[str], tuple[str, Mapping[str, Any]]]
 
 BUILDERS = ("oci", "def", "docker")
-# The builder that builds images a sandbox provider runs: SIF files for singularity (def where the runtime is
-# Apptainer: provider_builder), local images for docker.  The other providers pull their images from a registry
-# (enroot), or run none (process).
-PROVIDER_BUILDERS = {"singularity": "oci", "docker": "docker"}
+# The builder that builds images a sandbox provider runs: SIF files for singularity and SIF-backed gvisor
+# (def where the runtime is Apptainer: provider_builder), local images for docker.  The other providers pull
+# their images from a registry (enroot, or gvisor with images="enroot"/"oci"), or run none (process).
+PROVIDER_BUILDERS = {"singularity": "oci", "gvisor": "oci", "docker": "docker"}
 _SQUASHFS_MAGIC = b"hsqs"
 # A "# syntax=" parser directive, and the frontend images of Docker's own Dockerfile syntax, 1.x releases (and
 # latest) without labs features, which BuildKit's built-in Dockerfile frontend implements.
@@ -1478,11 +1478,16 @@ def _rmtree_force(path: Path) -> None:
         shutil.rmtree(path, onexc=_onexc)
 
 
-def provider_builder(provider: str) -> str | None:
+def provider_builder(provider: str, provider_options: Mapping[str, Any] | None = None) -> str | None:
     """The builder of the images that the sandbox provider ``provider`` runs (:data:`PROVIDER_BUILDERS`): for
-    ``singularity`` ``oci``, but ``def`` where its runtime is Apptainer, which has no BuildKit; None for a provider
-    that pulls its images from a registry (``enroot``) or runs none (``process``)."""
+    ``singularity`` and SIF-backed ``gvisor`` (``images`` unset or ``"sif"``) ``oci``, or ``def`` where its runtime
+    is Apptainer, which has no BuildKit; None for a provider that pulls its images from a registry (``enroot``, or
+    ``gvisor`` with ``images`` set to ``"enroot"`` or ``"oci"``) or runs none (``process``)."""
 
+    if provider == "gvisor":
+        images = (provider_options or {}).get("images")
+        if images is not None and images != "sif":
+            return None
     builder = PROVIDER_BUILDERS.get(provider)
     return "def" if builder == "oci" and _runtime_is_apptainer() else builder
 

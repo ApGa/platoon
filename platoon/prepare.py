@@ -479,7 +479,7 @@ def _missing_images(
     if not missing:
         return PrepareStep(where, "images", "current", f"current: {shown} has the {_images_count(plan.images)}")
     provider = service.provider_name
-    builder = provider_builder(provider)
+    builder = provider_builder(provider, service.provider_options)
     lacking = f"{len(missing)} of the {_images_count(plan.images)}"
     if dry_run:
         how = (

@@ -414,8 +414,10 @@ def make_datum_from_accumulator(
                 "error-action mask/token alignment mismatch: "
                 f"tokens={len(accumulator.full_sequence)}, mask={len(accumulator.error_action_mask)}"
             )
+        # Store as int64 (0/1) rather than bool: tinker>=0.40 TensorData only supports int64/float32,
+        # and filter_error_tokens converts it back with .bool().
         loss_fn_inputs[ERROR_ACTION_MASK_KEY] = TensorData.from_torch(
-            torch.tensor(accumulator.error_action_mask[1:], dtype=torch.bool)
+            torch.tensor(accumulator.error_action_mask[1:], dtype=torch.int64)
         )
     if traj_depth is not None:
         loss_fn_inputs["traj_depth"] = TensorData.from_torch(torch.tensor([traj_depth], dtype=torch.long))
