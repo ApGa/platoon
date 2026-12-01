@@ -1053,7 +1053,20 @@ def _build_oci_podman(
             ]
         )
     sub_runner.run(
-        [*base_cmd, "build", "--format", "docker", "--isolation", "oci", "--network=host", "-t", tag, "-f", "Dockerfile", "."],
+        [
+            *base_cmd,
+            "build",
+            "--format",
+            "docker",
+            "--isolation",
+            "oci",
+            "--network=host",
+            "-t",
+            tag,
+            "-f",
+            "Dockerfile",
+            ".",
+        ],
         cwd=context,
     )
     raw_config = sub_runner.run([*base_cmd, "image", "inspect", "--format", "{{json .Config}}", tag])

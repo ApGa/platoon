@@ -8,6 +8,15 @@ release, require a range such as `platoon[tinker,ors]>=0.6,<0.7`.
 
 ### New features
 
+- **Harbor read-only named compose volumes, namespaced MCP `concurrent_tools`, and Apptainer + rootless Podman OCI
+  builds.** Harbor's compose planner (`COMPOSE_RULE = "harbor-c178c20-readonly-volumes-v1"`) now preserves `read_only`
+  flags on named compose volumes (enabling isolated solver/world/verifier stacks such as Toolathlon v2 where the solver
+  mounts shared state read-only). `service_kwargs.concurrent_tools` now accepts explicitly listed namespaced MCP tools
+  (`server__tool`, validated against the MCP name syntax) alongside generic tools. The `oci` SIF builder
+  (`platoon.envs.harbor.builders`) now supports Apptainer via rootless `podman build` + `podman save oci-archive:` +
+  `apptainer build` (automatically passing `--runtime runsc` with rootless flags including `overlay2=none` when gVisor
+  `runsc` is on `PATH`, enabling multi-stage builds and non-root `USER` steps without `/etc/subuid`).
+
 - **gVisor sandbox provider (`provider: gvisor`) and gVisor pod services on Singularity/enroot.** Added
   `platoon.sandbox.gvisor.GvisorProvider` adapting `hpc_sandbox.GvisorProvider` (rootless `runsc`, full root
   capabilities inside the Sentry without `--fakeroot` or subordinate ids, built-in `--overlay2`, and `network: none`).
