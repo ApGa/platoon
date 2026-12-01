@@ -39,6 +39,10 @@ def key_refusal(exc: BaseException, *, asked: str | None = None) -> TinkerKeyRef
         error = error.__cause__
     if not isinstance(error, tinker.APIStatusError) or error.status_code not in KEY_REFUSALS:
         return None
+    # Tinker SDK >= 0.40 may defer creating the session until the first client request, so a session refusal on
+    # /api/v1/create_session can surface inside a `key_refusals(asked=...)` block rather than ServiceClient().
+    if _is_session_request(error):
+        asked = None
     # The key's rules, imported only for a refusal: the processes that sample through this module (rollout workers
     # among them) need not import the evaluation package.
     from platoon.eval.config_defs import tinker_key_refused
@@ -85,3 +89,21 @@ def _service(error: tinker.APIStatusError) -> str | None:
 
     request = getattr(error, "request", None)
     return url_origin(str(request.url)) if request is not None else None
+
+
+def _is_session_request(error: tinker.APIStatusError) -> bool:
+    """Whether ``error`` answered the client/session bootstrap request (not a later operation on an open session).
+
+    Tinker SDK <0.40 opens its session with ``/api/v1/create_session`` inside ``ServiceClient()``; SDK >=0.40 defers
+    the first handshake (``/api/v1/client/config`` or ``/api/v1/create_session``) until the first client call.
+    """
+
+    request = getattr(error, "request", None)
+    url = getattr(request, "url", None)
+    if url is None:
+        return False
+    path = getattr(url, "path", None)
+    if not isinstance(path, str):
+        path = str(url).split("?", 1)[0]
+    normalized = path.rstrip("/")
+    return normalized.endswith(("/create_session", "/client/config"))
