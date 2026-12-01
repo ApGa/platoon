@@ -95,6 +95,7 @@ class RolloutStartup:
         self.workflows = [workflow for workflow in workflows if workflow is not None]
         self.node_services: Any = None  # a NodeServiceRunner when the environments declare node services
         self._staging: asyncio.Future[Any] | None = None
+        self._remote_staging: asyncio.Task[dict[str, str]] | None = None
         self._began = 0.0
 
     @classmethod
@@ -143,14 +144,67 @@ class RolloutStartup:
         await self.node_services.stop()
         return self.node_services.failure
 
+    def _remote_worker_specs(self) -> tuple[list[Any], bool]:
+        """Remote worker node specs for staging, and whether this node also runs rollouts."""
+
+        from platoon.train.workers.remote import parse_worker_nodes, resolve_worker_nodes
+
+        specs: list[Any] = []
+        seen: set[str] = set()
+        has_local = False
+        saw_explicit = False
+        for workflow in self.workflows:
+            sup = getattr(workflow, "_supervisor", None)
+            pool = getattr(sup, "_remote_pool", None) if sup is not None else None
+            if pool is not None:
+                saw_explicit = True
+                has_local = has_local or pool.has_local
+                for spec in pool.remote_specs:
+                    if spec.label not in seen:
+                        seen.add(spec.label)
+                        specs.append(spec)
+                continue
+            settings = getattr(workflow, "settings", None)
+            raw_nodes = getattr(settings, "worker_nodes", ()) if settings is not None else ()
+            if raw_nodes:
+                saw_explicit = True
+                parsed = parse_worker_nodes(raw_nodes)
+                has_local = has_local or any(s.is_local for s in parsed)
+                for spec in parsed:
+                    if not spec.is_local and spec.label not in seen:
+                        seen.add(spec.label)
+                        specs.append(spec)
+        if not saw_explicit:
+            env_specs = resolve_worker_nodes()
+            remotes = [s for s in env_specs if not s.is_local]
+            if remotes:
+                specs = remotes
+                has_local = any(s.is_local for s in env_specs)
+            else:
+                has_local = True
+        return specs, has_local
+
     def _stage(self) -> None:
         if not self.toolchains:
             return
         from platoon.harness.toolchains import prestage
+        from platoon.train.workers.remote import stage_toolchains_on_remote_nodes
 
         self._began = time.monotonic()
-        logger.info("Staging the toolchains %s on this node ahead of the first rollout", ", ".join(self.toolchains))
-        self._staging = _in_thread(prestage, self.toolchains, log=logger.info)
+        remotes, stage_local = self._remote_worker_specs()
+        if stage_local:
+            logger.info("Staging the toolchains %s on this node ahead of the first rollout", ", ".join(self.toolchains))
+            self._staging = _in_thread(prestage, self.toolchains, log=logger.info)
+        if remotes:
+            logger.info(
+                "Staging the toolchains %s on %d remote worker node(s) (%s) ahead of the first rollout",
+                ", ".join(self.toolchains),
+                len(remotes),
+                ", ".join(s.label for s in remotes),
+            )
+            self._remote_staging = asyncio.create_task(
+                stage_toolchains_on_remote_nodes(remotes, self.toolchains, timeout_s=STAGING_WAIT_S)
+            )
 
     async def ready(self, *, timeout: float | None = None, stop: asyncio.Event | None = None) -> None:
         """Wait until the node services are up and the toolchains are staged; at once when there are none.  It waits
@@ -164,17 +218,19 @@ class RolloutStartup:
 
         if self.node_services is not None:
             await self.node_services.ready(stop=stop)
-        if self._staging is None:
+        pending = [f for f in (self._staging, self._remote_staging) if f is not None]
+        if not pending:
             return
         waited = time.monotonic()
         deadline = waited + (STAGING_WAIT_S if timeout is None else timeout)
         # A second at a time: a signal handler that sets ``stop`` does not wake the event loop by itself.
-        while not self._staging.done() and not (stop is not None and stop.is_set()):
+        while any(not f.done() for f in pending) and not (stop is not None and stop.is_set()):
             if (remaining := deadline - time.monotonic()) <= 0:
                 break
-            await asyncio.wait([self._staging], timeout=min(remaining, 1.0))
+            still = [f for f in pending if not f.done()]
+            await asyncio.wait(still, timeout=min(remaining, 1.0))
         now = time.monotonic()
-        if not self._staging.done():
+        if any(not f.done() for f in pending):
             why = "a shutdown was asked for" if stop is not None and stop.is_set() else f"after {now - waited:.0f}s"
             logger.warning(
                 "Starting the rollouts before the toolchains %s are staged (%s): the staging goes on, and each rollout "
@@ -182,16 +238,24 @@ class RolloutStartup:
                 ", ".join(self.toolchains),
                 why,
             )
-            self._staging.add_done_callback(self._staged_late)
+            if self._staging is not None and not self._staging.done():
+                self._staging.add_done_callback(self._staged_late)
             return
-        if (error := self._staging.exception()) is not None:  # each rollout stages it itself, as before
+        if self._staging is not None and (error := self._staging.exception()) is not None:
             logger.warning("could not stage the toolchains %s ahead of the rollouts", self.toolchains, exc_info=error)
-            return
-        logger.info(
-            "Staged the toolchains in %.1fs, %.1fs of it after the rest of the start-up: the rollouts start now",
-            now - self._began,
-            now - waited,
-        )
+        if self._remote_staging is not None:
+            if (rem_err := self._remote_staging.exception()) is not None:
+                logger.warning("could not stage the toolchains %s on remote worker nodes", self.toolchains, exc_info=rem_err)
+            else:
+                for node_label, status in (self._remote_staging.result() or {}).items():
+                    if status != "ok":
+                        logger.warning("remote toolchain staging on %s returned %s", node_label, status)
+        if self._staging is None or self._staging.exception() is None:
+            logger.info(
+                "Staged the toolchains in %.1fs, %.1fs of it after the rest of the start-up: the rollouts start now",
+                now - self._began,
+                now - waited,
+            )
 
     def _staged_late(self, staging: asyncio.Future[Any]) -> None:
         """Say how the staging that the rollouts did not wait for ended."""
