@@ -528,7 +528,12 @@ def _service(
         },
         volumes=[
             *(
-                Volume(target=mount["target"], name=mount.get("name"), tmpfs=mount["type"] == "tmpfs")
+                Volume(
+                    target=mount["target"],
+                    name=mount.get("name"),
+                    tmpfs=mount["type"] == "tmpfs",
+                    read_only=bool(mount.get("read_only", False)),
+                )
                 for mount in data.get("volumes") or ()
                 if mount["type"] in ("volume", "tmpfs") and not mount.get("masks")  # one that masks a bind: its copy's
             ),

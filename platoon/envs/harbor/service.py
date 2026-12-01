@@ -133,6 +133,7 @@ INIT_LOG = "/tmp/platoon-init/init.log"
 NODE_SCOPE_WAIT_S = 600.0
 _SCOPE_VARIABLE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 _REPORTED: set[tuple[str, str]] = set()  # hold-out reports logged by this process: (dataset, eval digest)
+_TASK_CONCURRENT_TOOL = re.compile(r"[A-Za-z_][A-Za-z0-9_]*__[A-Za-z0-9_]+")
 
 
 class HarborEnvironmentService:
@@ -292,8 +293,17 @@ class HarborEnvironmentService:
         node_services: Mapping[str, Any] | None = None,
     ) -> None:
         concurrent = frozenset([concurrent_tools] if isinstance(concurrent_tools, str) else concurrent_tools)
-        if unknown := sorted(concurrent - {spec.name for spec in TOOL_SPECS}):
-            raise ValueError(f"concurrent_tools names unknown tools {unknown}; the tools are bash, view, write, edit")
+        # Task MCP tools are discovered only when the stack opens. Their
+        # namespaced names may be explicitly opted into the same concurrency
+        # gate as native tools; defaults and exclusive grading remain unchanged.
+        native_tools = {spec.name for spec in TOOL_SPECS}
+        if unknown := sorted(
+            name for name in concurrent if name not in native_tools and not _TASK_CONCURRENT_TOOL.fullmatch(name)
+        ):
+            raise ValueError(
+                f"concurrent_tools names unknown tools {unknown}; expected bash, view, write, edit "
+                "or a namespaced task MCP tool (server__tool)"
+            )
         if not close_timeout_s > 0:
             raise ValueError("close_timeout_s must be positive")
         if isinstance(max_artifact_bytes, bool) or not isinstance(max_artifact_bytes, int) or max_artifact_bytes < 1:
