@@ -55,8 +55,17 @@ class ScriptedSampler:
     async def sample_async(self, *, prompt, sampling_params, num_samples):
         self.prompts.append(prompt)
         tokens = self.tokenizer.encode(self.script.pop(0) + "<|im_end|>", add_special_tokens=False)
-        sequence = {"stop_reason": "stop", "tokens": tokens, "logprobs": [-0.5] * len(tokens)}
-        return tinker.types.SampleResponse.model_validate({"sequences": [sequence], "type": "sample"})
+        logprobs = [-0.5] * len(tokens)
+        if hasattr(tinker.types.SampleResponse, "model_validate"):
+            sequence = {"stop_reason": "stop", "tokens": tokens, "logprobs": logprobs}
+            return tinker.types.SampleResponse.model_validate({"sequences": [sequence], "type": "sample"})
+        seq_obj = tinker.types.SampledSequence(
+            stop_reason="stop",
+            sequence_id=f"spec-{len(self.prompts)}",
+            _tokens_list=tokens,
+            _logprobs_list=logprobs,
+        )
+        return tinker.types.SampleResponse(sequences=[seq_obj])
 
     def sample(self, **kwargs):
         raise AssertionError("the gateway samples asynchronously")
