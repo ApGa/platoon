@@ -59,6 +59,7 @@ Build and train systems of agents.
 - [`eval`](#platoon-eval)
 - [`prepare`](#platoon-prepare)
 - [`rollout`](#platoon-rollout)
+- [`worker-daemon`](#platoon-worker-daemon)
 - [`viz`](#platoon-viz)
 
 **Commands**:
@@ -77,6 +78,7 @@ Build and train systems of agents.
 * [`toolchain`](#platoon-toolchain): Build the toolchains that CLI harnesses run from inside task sandboxes.
 * [`train`](#platoon-train): Train with Tinker on the environments a config selects.
 * [`viz`](#platoon-viz): Open the trajectory viewer: tail, replay or show-dump event files (`platoon viz --help` lists them).
+* [`worker-daemon`](#platoon-worker-daemon): Run a per-node rollout worker daemon for multi-node training (``PLATOON_WORKER_NODES``).
 
 ### platoon config
 
@@ -690,6 +692,21 @@ platoon prepare command that makes them (the rollout never fetches), which --pre
     loads the tokenizer of the model and renderer the rollout samples (--model, --renderer). Use it on a laptop
     or a single node. On a cluster, prepare once on a CPU node instead: in a GPU job, this spends GPU time
     building. *[default: False]*
+
+### platoon worker-daemon
+
+```console
+platoon worker-daemon [OPTIONS]
+```
+
+Run a per-node rollout worker daemon for multi-node training (``PLATOON_WORKER_NODES``).
+
+**Parameters**:
+
+* `--host STR`: *[default: 0.0.0.0]*
+* `--port INT`: *[default: 19100]*
+* `--slots INT`:
+* `--token STR`:
 
 ### platoon viz
 

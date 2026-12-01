@@ -277,11 +277,13 @@ class RunReaper:
         *,
         label: Mapping[str, str] | None = None,
         timeout_s: float = REAP_TIMEOUT_S,
+        worker_nodes: Sequence[str] | None = None,
     ) -> None:
         self.run_dir = Path(run_dir)
         self.providers = [(provider, dict(options)) for provider, options in providers]
         self.label = dict(label) if label else sandbox_cleanup.run_label(run_dir)
         self.timeout_s = float(timeout_s)
+        self.worker_nodes = None if worker_nodes is None else list(worker_nodes)
 
     def reap(self, when: str, *, workers: bool = False, own: bool = False) -> int:
         """Reap the run's sandboxes and log how many went, ``when`` saying when; returns that count; never raises.
@@ -313,6 +315,24 @@ class RunReaper:
         for record, count in zip(records, reaped, strict=True):
             name = record.provider if record.provider not in counts else f"{record.provider} {record.options}"
             counts[name] = count
+        try:
+            from platoon.train.workers.remote import parse_worker_nodes, reap_on_remote_nodes, resolve_worker_nodes
+
+            specs = resolve_worker_nodes() if self.worker_nodes is None else parse_worker_nodes(self.worker_nodes)
+            remotes = [s for s in specs if not s.is_local]
+        except Exception:  # noqa: BLE001
+            remotes = []
+        if remotes:
+            remote_counts = await reap_on_remote_nodes(
+                remotes,
+                str(self.run_dir),
+                self.providers,
+                self.label,
+                workers=workers,
+                timeout_s=self.timeout_s,
+            )
+            for node_label, count in remote_counts.items():
+                counts[f"remote:{node_label}"] = count
         total = sum(counts.values())
         if self.providers:
             detail = ", ".join(f"{name}: {count}" for name, count in counts.items())

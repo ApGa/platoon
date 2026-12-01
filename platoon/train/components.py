@@ -260,6 +260,7 @@ _ENTRY_REFUSED_KEYS = {
             "worker_binding_poll_seconds",
             "worker_unbounded_rollout_budget_seconds",
             "worker_python_env_isolation",
+            "worker_nodes",
         )
     },
 }

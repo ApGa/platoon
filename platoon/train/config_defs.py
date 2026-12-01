@@ -197,6 +197,9 @@ class WorkflowConfig:
     worker_unbounded_rollout_budget_seconds: float = 24 * 3600.0
     # Wrap the rollout in isolated_rollout_python_environment().
     worker_python_env_isolation: bool = False
+    # Optional multi-node rollout worker endpoints (``local[?slots=N]`` or ``[tcp://]host:port[?slots=N]``).
+    # Empty list falls back to ``PLATOON_WORKER_NODES`` env var, or local single-node execution when unset.
+    worker_nodes: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         gamma = self.depth_level_discount_gamma
@@ -256,6 +259,15 @@ class WorkflowConfig:
             # the others -- breaking their imports and every in-flight MCP
             # bridge launch, which uses sys.executable.
             raise ValueError("worker_python_env_isolation requires rollout_isolation='process'")
+        if not isinstance(self.worker_nodes, (list, tuple)) or not all(
+            isinstance(item, str) for item in self.worker_nodes
+        ):
+            raise ValueError(f"worker_nodes must be a list of endpoint strings, got {self.worker_nodes!r}")
+        self.worker_nodes = list(self.worker_nodes)
+        if self.worker_nodes:
+            from platoon.train.workers.remote import parse_worker_nodes
+
+            parse_worker_nodes(self.worker_nodes)
 
 
 # What an evaluation during training takes from train.workflow_config, unless its own eval.workflow_config sets it
@@ -275,6 +287,7 @@ EVAL_INHERITED_KEYS = (
     "worker_binding_poll_seconds",
     "worker_unbounded_rollout_budget_seconds",
     "worker_python_env_isolation",
+    "worker_nodes",
 )
 # The keys that shape groups, advantages and filters, which keep evaluation's own defaults unless it sets them.
 EVAL_OWN_KEYS = (

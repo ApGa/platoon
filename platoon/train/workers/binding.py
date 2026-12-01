@@ -46,6 +46,7 @@ import os
 import pickle
 import threading
 import time
+import uuid
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -68,7 +69,7 @@ def publish_binding(sampling_client: Any, version: int, path: str) -> None:
     )
     directory = os.path.dirname(path) or "."
     os.makedirs(directory, mode=0o700, exist_ok=True)
-    tmp_path = f"{path}.{os.getpid()}.tmp"
+    tmp_path = f"{path}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
     descriptor = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
         with os.fdopen(descriptor, "wb") as handle:
