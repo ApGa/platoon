@@ -312,6 +312,10 @@ class _PodBackend:
 
     async def start_service(self, name: str, spec: ServiceSpec) -> _PodService:
         run_as = self.run_modes[name]
+        extra: dict[str, Any] = {}
+        if (spec.privileged or spec.cap_add) and getattr(self.provider.inner, "gvisor", None) is not None:
+            extra["runtime"] = "gvisor"
+            run_as = "root"
         sandbox = dataclasses.replace(
             spec.sandbox,
             mounts=[*spec.sandbox.mounts, *self.volumes.mounts(name, spec)],
@@ -325,6 +329,7 @@ class _PodBackend:
                 shm_mb=spec.shm_mb,
                 ulimits=dict(spec.ulimits),
                 run_as=run_as,
+                **extra,
             )
         )
         routes = _PodRoutes({upstream: self.pod.routes[upstream] for upstream in spec.sandbox.upstreams})

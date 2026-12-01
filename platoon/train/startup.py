@@ -255,7 +255,11 @@ HARNESS_ROLLOUT_MODULES: tuple[str, ...] = (
 )
 # The modules of the services and sandbox providers a rollout's environment opens through, beyond the class's own.
 _ORS_MODULES = ("platoon.envs.ors", "platoon.envs.ors.service", "openreward")
-_PROVIDER_MODULES = {"singularity": ("hpc_sandbox",), "enroot": ("hpc_sandbox",)}
+_PROVIDER_MODULES = {
+    "singularity": ("hpc_sandbox",),
+    "enroot": ("hpc_sandbox",),
+    "gvisor": ("hpc_sandbox",),
+}
 _HARBOR_DEFAULT_PROVIDER = "docker"
 _THIS = __name__
 

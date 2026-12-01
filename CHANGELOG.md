@@ -19,6 +19,13 @@ release, require a range such as `platoon[tinker,ors]>=0.6,<0.7`.
   plus Harbor `service_kwargs.agent_timeout_s` and `service_kwargs.prompt_filter`, and `platoon-react` context
   compaction and strict tool-call options.
 
+- **gVisor sandbox provider (`provider: gvisor`) and gVisor pod services on Singularity/enroot.** Added
+  `platoon.sandbox.gvisor.GvisorProvider` adapting `hpc_sandbox.GvisorProvider` (rootless `runsc`, full root
+  capabilities inside the Sentry without `--fakeroot` or subordinate ids, built-in `--overlay2`, and `network: none`).
+  Setting `gvisor: true` (or a mapping of gVisor options) in `singularity` or `enroot` `provider_options` also enables
+  the `privileged` capability and routes `privileged: true` / `cap_add` stack sidecars to `runtime="gvisor"` inside the
+  pod.
+
 - **Episode programs take options (RFC 0016): `@pt.program(name, options=..., check=...)` and
   `environments[].program_options`.** A program had nowhere to put its settings but `rollout_config.extra`, which
   nothing checks: a misspelled key there loaded, and the program read its default. Now a program declares the schema of

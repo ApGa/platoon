@@ -241,14 +241,16 @@ class HpcProvider:
     def __init__(self, **options: Any) -> None:
         self.hpc_sandbox = import_hpc_sandbox(self.name)  # the package it adapts
         self.options = dict(options)  # as hpc-sandbox's provider takes them: what reaping rebuilds it from
-        self.inner = getattr(self.hpc_sandbox, self.inner_class)(**options)
-        # Of the inner provider's capabilities, those of platoon's contract, and the adapter's own: both runtimes run a
+        inner_options = _build_inner_options(self.hpc_sandbox, self.inner_class, options)
+        self.inner = getattr(self.hpc_sandbox, self.inner_class)(**inner_options)
+        # Of the inner provider's capabilities, those of platoon's contract, and the adapter's own: the runtimes run a
         # sandbox on this node, in this host's network namespace unless it has none of its own, and stacks as pods
         # where hpc-sandbox's pods can run them, which reach node services through their relays.
         inner = frozenset(self.inner.capabilities) & CAPABILITIES
         pods = "pods" in self.inner.capabilities and pods_refusal(self.name, self.inner_class) is None
         stacks = {STACKS, EXTERNALS} if pods else set()
-        self.capabilities: frozenset[str] = inner | {"routes", "host_loopback"} | stacks
+        privileged = {"privileged"} if pods and _has_gvisor_services(self.hpc_sandbox, self.inner) else set()
+        self.capabilities: frozenset[str] = inner | {"routes", "host_loopback"} | stacks | privileged
 
     @classmethod
     def network_none_refusal(cls, options: Mapping[str, Any]) -> str | None:
@@ -286,6 +288,30 @@ class HpcProvider:
         (:func:`platoon.sandbox.hpc_stacks.pods_refusal`)."""
 
         return pods_refusal(cls.name, cls.inner_class)
+
+    @classmethod
+    def privilege_refusal(cls, options: Mapping[str, Any]) -> str | None:
+        """Why a provider built with ``options`` would not give a stack's services privileges
+        (:func:`platoon.sandbox.privilege_refusal`): Singularity and enroot pods run privileged services in gVisor
+        when ``provider_options.gvisor`` is set (hpc-sandbox 0.7 on, with ``runsc`` on PATH)."""
+
+        gvisor_opt = options.get("gvisor")
+        if not gvisor_opt or cls.inner_class == "GvisorProvider":
+            return f"the {cls.name!r} sandbox provider gives no service such privileges (the docker provider does)"
+        try:
+            hpc_sandbox = importlib.import_module("hpc_sandbox")
+        except ImportError:
+            return None
+        spec_cls = getattr(hpc_sandbox, "ServiceSpec", None)
+        fields = {f.name for f in dataclasses.fields(spec_cls)} if dataclasses.is_dataclass(spec_cls) else set()
+        if "runtime" not in fields:
+            return (
+                f"the {cls.name!r} provider needs hpc-sandbox 0.7 or later to run privileged pod services under gVisor"
+            )
+        binary = str(gvisor_opt["binary"]) if isinstance(gvisor_opt, Mapping) and gvisor_opt.get("binary") else "runsc"
+        if shutil.which(binary) is None:
+            return f"the {cls.name!r} provider's gvisor pod services need {binary!r} on PATH"
+        return None
 
     async def start(self, spec: SandboxSpec) -> HpcSandbox:
         return await self._open(spec, lambda inner_spec: self.inner.start(inner_spec))
@@ -396,6 +422,37 @@ class HpcProvider:
             labels=dict(spec.labels if labels is None else labels),
             **owners,
         )
+
+
+def _build_inner_options(hpc_sandbox: Any, inner_class: str, options: Mapping[str, Any]) -> dict[str, Any]:
+    """Translate high-level adapter options (``gvisor: true | {...}`` on Singularity/enroot) into inner kwargs."""
+
+    built = dict(options)
+    if inner_class != "GvisorProvider" and "gvisor" in built:
+        raw = built["gvisor"]
+        if raw is False or raw is None:
+            built.pop("gvisor")
+        elif raw is True or isinstance(raw, Mapping):
+            gvisor_opts = {} if raw is True else dict(raw)
+            for inherited in ("scratch_root", "image_cache"):
+                if inherited in options and inherited not in gvisor_opts:
+                    gvisor_opts[inherited] = options[inherited]
+            built["gvisor"] = hpc_sandbox.GvisorProvider(**gvisor_opts)
+        elif not isinstance(raw, getattr(hpc_sandbox, "GvisorProvider", ())):
+            raise ValueError(
+                f"gvisor must be a bool, a mapping of GvisorProvider options, or a GvisorProvider, got {raw!r}"
+            )
+    return built
+
+
+def _has_gvisor_services(hpc_sandbox: Any, inner: Any) -> bool:
+    """Whether ``inner`` (a Singularity or enroot provider) can run privileged pod services under gVisor."""
+
+    if getattr(inner, "gvisor", None) is None:
+        return False
+    spec_cls = getattr(hpc_sandbox, "ServiceSpec", None)
+    fields = {f.name for f in dataclasses.fields(spec_cls)} if dataclasses.is_dataclass(spec_cls) else set()
+    return "runtime" in fields
 
 
 async def _stop_once_started(starting: asyncio.Future[Any], token: int) -> None:

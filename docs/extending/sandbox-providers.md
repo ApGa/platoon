@@ -9,7 +9,7 @@ it on CPU with a Harbor task.
 
 - Platoon installed (`pip install 'platoon[tinker,ors]'`, or `uv sync --extra tinker --extra ors` in a checkout).
 - [Sandboxes and Harbor tasks](../how-to/sandboxes-and-harbor.md): how Harbor tasks use sandboxes, and the built-in
-  providers `process`, `docker`, `singularity` and `enroot`.
+  providers `process`, `docker`, `singularity`, `enroot` and `gvisor`.
 
 ## What a provider does
 
