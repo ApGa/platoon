@@ -1049,6 +1049,7 @@ def _build_oci_podman(
                 "--runtime-flag=ignore-cgroups",
                 "--runtime-flag=network=host",
                 "--runtime-flag=platform=systrap",
+                "--runtime-flag=overlay2=none",
             ]
         )
     sub_runner.run(
