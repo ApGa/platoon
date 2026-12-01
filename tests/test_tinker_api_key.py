@@ -281,6 +281,14 @@ def _assert_ends_with_the_refusal(err: str, url: str, status: int) -> None:
     assert REFUSED_KEY not in err
 
 
+# Tinker SDK <0.40 opens a session with /api/v1/create_session; SDK >=0.40 bootstraps with /api/v1/client/config first.
+_BOOTSTRAP_PATHS = frozenset({"/api/v1/create_session", "/api/v1/client/config"})
+
+
+def _assert_single_bootstrap_request(paths: list[str]) -> None:
+    assert len(paths) == 1 and paths[0] in _BOOTSTRAP_PATHS, paths
+
+
 @pytest.mark.parametrize("status", [401, 403])
 def test_rollout_with_a_refused_key_ends_with_one_line(tmp_path, capsys, refused_key, status):
     with refusing_service(status) as service:
@@ -289,7 +297,7 @@ def test_rollout_with_a_refused_key_ends_with_one_line(tmp_path, capsys, refused
         assert _exit_code(argv) == cli.EXIT_CONFIG
 
     _assert_ends_with_the_refusal(capsys.readouterr().err, service.url, status)
-    assert service.paths == ["/api/v1/create_session"]
+    _assert_single_bootstrap_request(service.paths)
 
 
 def test_eval_with_a_refused_key_ends_with_one_line_and_runs_no_rollout(tmp_path, capsys, monkeypatch, refused_key):
@@ -298,7 +306,7 @@ def test_eval_with_a_refused_key_ends_with_one_line_and_runs_no_rollout(tmp_path
         assert _exit_code(["eval", _eval_config(tmp_path)]) == cli.EXIT_CONFIG
 
     _assert_ends_with_the_refusal(capsys.readouterr().err, service.url, 401)
-    assert service.paths == ["/api/v1/create_session"]  # one rollout asked for a session; none started after it
+    _assert_single_bootstrap_request(service.paths)  # one rollout asked for a session; none started after it
     assert not list((tmp_path / "out").rglob("metadata.json"))
 
 
@@ -312,7 +320,7 @@ def test_eval_in_worker_processes_with_a_refused_key_ends_with_one_line(tmp_path
         assert _exit_code(["eval", config]) == cli.EXIT_CONFIG
 
     _assert_ends_with_the_refusal(capfd.readouterr().err, service.url, 403)  # the worker printed no traceback
-    assert service.paths == ["/api/v1/create_session"]
+    _assert_single_bootstrap_request(service.paths)
     assert not list((tmp_path / "out").rglob("metadata.json"))
 
 
@@ -322,7 +330,7 @@ def test_train_with_a_refused_key_ends_with_one_line(tmp_path, capsys, monkeypat
         assert _exit_code(["train", _train_config(tmp_path)]) == cli.EXIT_CONFIG
 
     _assert_ends_with_the_refusal(capsys.readouterr().err, service.url, 401)
-    assert service.paths == ["/api/v1/create_session"]  # the trainer's policy sampler: its first session
+    _assert_single_bootstrap_request(service.paths)  # the trainer's policy sampler: its first session
 
 
 @pytest.fixture

@@ -500,8 +500,6 @@ def render_ids(gateway: Any, tools: list[dict] | None, messages: list[Any], over
 
 def run_episode(gateway: Any, tokenizer: Any) -> list[tuple[int, str]]:
     """Datum boundaries of the simulated episode: ``(model_input length, sha256 of its tokens)`` per datum."""
-    import tinker
-
     import platoon.train.tinker  # noqa: F401  (resolves the package's import cycle first)
     from platoon.gateway.core import RenderRequest
     from platoon.utils import tinker_data_processing as tdp
@@ -513,9 +511,9 @@ def run_episode(gateway: Any, tokenizer: Any) -> list[tuple[int, str]]:
     for i, (completion, tool_result, user_message) in enumerate(EPISODE):
         prompt = gateway.render(copy.deepcopy(messages), request)
         tokens = tokenizer.encode(completion, add_special_tokens=False) + stop
-        sampled = tinker.types.SampleResponse(
-            sequences=[tinker.types.SampledSequence(stop_reason="stop", tokens=tokens, logprobs=[-0.5] * len(tokens))]
-        )
+        from platoon.testing import sample_response
+
+        sampled = sample_response(tokens, logprob=-0.5)
         response = gateway.parse(prompt, sampled, request)
         interactions[f"c{i}"] = SimpleNamespace(
             obs=prompt, action=SimpleNamespace(tokens=tokens, logprobs=[-0.5] * len(tokens)), routing_id=None

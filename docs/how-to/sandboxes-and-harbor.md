@@ -68,6 +68,13 @@ Both providers keep the host's environment out of their sandboxes, `TERM` and pr
 commands in a sandbox need a proxy, set its variables in the Harbor service's `env`
 ([step 2](#2-point-a-config-at-the-dataset)).
 
+For workloads that need root capabilities inside a container (nested Docker, `iptables`, `strace`, `mount`, or user
+switching without `--fakeroot` / subordinate ids), Platoon also provides `provider: gvisor` (wrapping
+`hpc_sandbox.GvisorProvider`, requiring `runsc` on `PATH`). Standalone `gvisor` runs single sandboxes; for
+multi-container stacks with `privileged: true` or `cap_add` sidecars on HPC clusters, set `gvisor: true` (or a mapping
+of `GvisorProvider` options such as `{platform: systrap, net_raw: true}`) inside `singularity` or `enroot`
+`provider_options` to run privileged services in gVisor inside the pod.
+
 ### The singularity provider's root filesystem
 
 `rootfs_layout` picks how each sandbox gets its root filesystem, and `HPC_SANDBOX_ROOTFS_LAYOUT` in the job's
@@ -213,6 +220,8 @@ configs](configs.md#2-build-on-it-with-extends)):
 | `tool_timeout_s` | 300 | The limit of one tool call (`bash`, `view`, `write`, `edit`, and the tools of the task's MCP servers) for harnesses that use the env's tools |
 | `verifier_timeout_multiplier` | 1.0 | Scales each task's `[verifier] timeout_sec` (default 600) |
 | `agent_timeout_multiplier` | 1.0 | Scales each task's `[agent] timeout_sec`, which bounds the harness ([below](#harness-timeouts-and-crashes)) and, without a rollout `timeout`, a rollout's deadline ([Run it](#4-run-it)) |
+| `agent_timeout_s` | none | Optional per-environment override (in seconds) for each task's `[agent] timeout_sec` before `agent_timeout_multiplier` is applied |
+| `prompt_filter` | none | Optional callable or `module:attr` that rewrites each task's prompt before the harness starts |
 | `reward` | `{primary: reward}` | The [reward contract](#rewards-the-reward-contract-and-log-classifiers): `{primary, components, range, check}`, a reward name, or a list of the names that may train |
 | `verifier_classifiers` | none | Verifier-log patterns that make an outcome `invalid`: a named set (`harbor-common`), `{pattern, kind}` tables, or a list of both |
 | `agent_user` | `refuse` | A task that sets `[agent].user` or `[verifier].user`: `refuse` it, `ignore` the user and run as the sandbox's own user (recorded in the outcome's `ignored_users`), or, since 0.5.0, `honor` it, running each phase as its user as Harbor does ([Users in task sandboxes](#users-in-task-sandboxes)) |

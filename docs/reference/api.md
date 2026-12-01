@@ -260,6 +260,7 @@ One recorded model call: the assistant message (`content`, `tool_calls`, `reason
 | `call_id` | `str` | required | The id of the recorded call. |
 | `message` | `Mapping[str, Any]` | required | The assistant message, in Chat Completions form. |
 | `finish_reason` | `str` | required | Why generation stopped, for example `stop`, `length` or `tool_calls`. |
+| `unparsed_tool_calls` | `int` | `0` | Tool-call blocks in the reply that failed to parse. |
 | `text` | `str` | | The visible text of the reply ("" when the model only called tools). Read-only. |
 | `reasoning` | `str \| None` | | The model's reasoning text, when the renderer separates it from the reply. Read-only. |
 | `tool_calls` | `Sequence[Mapping[str, Any]]` | | OpenAI tool calls (`{"id", "type": "function", "function": {"name", "arguments"}}`), possibly empty. Read-only. |

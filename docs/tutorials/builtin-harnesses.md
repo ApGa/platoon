@@ -72,6 +72,10 @@ A minimal tool-calling loop over `ctx.chat` ([`react.py`](../../platoon/harness/
 |---|---|---|
 | `system_prompt` | none | a system message before the instruction |
 | `sampling` | `{}` | Chat Completions parameters for every call, such as `temperature`; they override the rollout's `inference_params` |
+| `stop_on_unparsed_tool_call` | `false` | end the loop immediately as `completed` (without executing any tool calls) when the model emits a tool call the renderer cannot parse, so the rollout is graded rather than continuing |
+| `condenser_max_tokens` | `0` (off) | when positive, summarize older turns with an auxiliary model call before each step whose conversation exceeds this approximate token budget |
+| `context_window_tokens` | `0` (off) | when positive, elide older tool outputs and reasoning (reserving `reply_reserve_tokens`) to keep prompts inside the context window |
+| `reply_reserve_tokens` | `0` | tokens reserved for the next assistant reply when enforcing `context_window_tokens` |
 
 ```yaml
 environments:

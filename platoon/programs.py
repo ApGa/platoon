@@ -504,8 +504,10 @@ class Episode:
 
     async def grade(self) -> Outcome:
         """Grade the session with the root run's failure taxonomy (``platoon.harness.inline.failure_outcome``)."""
-        from platoon.harness.inline import failure_outcome, grade_session
+        from platoon.harness.inline import failure_outcome, grade_session, truncation_outcome
 
+        if getattr(self.root, "truncation_stopped", False):
+            return truncation_outcome()
         reason = None
         if self.root_result is not None:
             failed, reason = failure_outcome(

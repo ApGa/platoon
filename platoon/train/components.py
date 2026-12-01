@@ -590,6 +590,10 @@ class EnvironmentConfig:
     # The harness's options: a function harness reads them as ``ctx.options``; a TOML spec checks them against its
     # ``[options]`` table and renders them into its launch (``platoon harness show NAME`` lists them).
     harness_options: dict[str, Any] = field(default_factory=dict)
+    # Optional override for a TOML harness spec's ``timeout_s`` ceiling (seconds): lets an entry raise or lower the
+    # harness cap (e.g. 7200 s for long-horizon science tasks on built-in ``openhands@1.54.0.post1``) without forking
+    # the spec file. ``None`` keeps the spec's own ``timeout_s``.
+    harness_timeout_s: float | None = None
     # What evaluation rollouts change (every split but ``train``): ``{harness_options: {...}, program_options: {...}}``,
     # merged over the entry's own, key by key, and ``workflow_config``, laid over the evaluation's settings.
     eval_overrides: EvalOverrides = field(default_factory=EvalOverrides)
@@ -606,6 +610,17 @@ class EnvironmentConfig:
         if not isinstance(self.harness_options, Mapping):
             raise ValueError(f"{where}: harness_options must be a mapping, got {self.harness_options!r}")
         self.harness_options = dict(self.harness_options)
+        if self.harness_timeout_s is not None:
+            if (
+                isinstance(self.harness_timeout_s, bool)
+                or not isinstance(self.harness_timeout_s, (int, float))
+                or not _positive(self.harness_timeout_s)
+            ):
+                raise ValueError(
+                    f"{where}: harness_timeout_s must be a finite positive number or null, "
+                    f"got {self.harness_timeout_s!r}"
+                )
+            self.harness_timeout_s = float(self.harness_timeout_s)
         try:
             self.eval_overrides = EvalOverrides.coerce(self.eval_overrides)
         except (TypeError, ValueError) as exc:
@@ -1063,6 +1078,7 @@ class EnvironmentRoute:
     # evaluation route); the rollout parses them against the program's schema (``ep.options``).
     program_options: dict[str, Any] = field(default_factory=dict)
     harness_options: dict[str, Any] = field(default_factory=dict)
+    harness_timeout_s: float | None = None
     agents: AgentTreeConfig = field(default_factory=AgentTreeConfig)
 
     def __post_init__(self) -> None:
@@ -1071,19 +1087,23 @@ class EnvironmentRoute:
         object.__setattr__(self, "on_harness_exit", HarnessExitPolicy.coerce(self.on_harness_exit))
         object.__setattr__(self, "program_options", dict(self.program_options or {}))
         object.__setattr__(self, "harness_options", dict(self.harness_options or {}))
+        if self.harness_timeout_s is not None:
+            object.__setattr__(self, "harness_timeout_s", float(self.harness_timeout_s))
 
     def attach(self, task: Task) -> Task:
         """A shallow copy of ``task`` whose misc carries this route (the original is left untouched).
 
         The route travels as the plain values of its fields (``asdict``), without an ``agents.root_role`` its entry
-        leaves unset, and without ``program_options`` when it has none: a config that sets neither keeps every
-        rollout request's bytes."""
+        leaves unset, without ``program_options`` when it has none, and without ``harness_timeout_s`` when unset: a
+        config that sets none keeps every rollout request's bytes."""
 
         payload = asdict(self)
         if self.agents.root_role is None:
             del payload["agents"]["root_role"]
         if not self.program_options:
             del payload["program_options"]
+        if self.harness_timeout_s is None:
+            del payload["harness_timeout_s"]
         routed = copy.copy(task)
         routed.misc = {**task.misc, ROUTE_MISC_KEY: payload}
         return routed
@@ -1213,7 +1233,9 @@ def harness_time_limit_s(task: Task, rollout: str | None) -> float | None:
         return None
     if route.program not in PLATOON_PROGRAMS:  # a program of the environment's own, over a function or a spec
         return None
-    _, spec_timeout = _spec_limit(route.harness)
+    is_spec, spec_timeout = _spec_limit(route.harness)
+    if is_spec and route.harness_timeout_s is not None:
+        spec_timeout = route.harness_timeout_s
     agent = _ask_service(
         task,
         "agent_timeout_s",

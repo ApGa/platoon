@@ -37,6 +37,7 @@ REGISTRY_KIND = "credit"
 # them, whatever the import order.
 BUILTIN_CREDIT_ESTIMATORS: dict[str, str] = {
     "group": "platoon.train.credit.group:GroupCredit",
+    "maxrl": "platoon.train.credit.maxrl:MaxRL",
     "keyed": "platoon.train.credit.keyed:Keyed",
     "reverse_kl": "platoon.train.credit.reverse_kl:ReverseKL",
     "running": "platoon.train.credit.running:Running",
@@ -53,7 +54,7 @@ CORE_SINGLE_MEMBER_CREDIT = frozenset({"running", "roles"})
 # Core's names, that of the estimator platoon adds included (gae): no package may register them.
 RESERVED_CREDIT_NAMES = frozenset({*BUILTIN_CREDIT_ESTIMATORS, "gae"})
 # Core's estimators, as messages name them.
-_CORE = "group, keyed, reverse_kl, running and roles"
+_CORE = "group, maxrl, keyed, reverse_kl, running and roles"
 # The estimator of an entry that names none, in a run that trains several policies (RFC 0021, D5).
 SEVERAL_POLICIES_DEFAULT = "keyed"
 # What a registered name may be: no spaces, and neither ``:`` (module:Class) nor ``@``.
