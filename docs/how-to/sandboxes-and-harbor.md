@@ -369,7 +369,7 @@ environments[science] dataset: fetched hf://my-org/science-tasks@3f1c0e9b6d2a4c8
 environments[science] hold-out: 5% of each source_dataset, grouped by kaggle_dataset_name, else split_group, joined by shared input files, seed 0
   ...
 environments[science] images: built 2 with the oci builder into the image map /shared/platoon-cache/harbor/images/singularity.json
-environments[science] toolchain openhands-1.54.0: built at /shared/platoon-cache/toolchains/openhands-1.54.0 for openhands@1.54.0.post1 (sha256:...)
+environments[science] toolchain openhands-1.54.0: built at /shared/platoon-cache/toolchains/openhands-1.54.0 for openhands@1.54.0.post2 (sha256:...)
 policy tokenizer: loaded Qwen/Qwen3.5-4B through the chat_template renderer, into the Hugging Face cache
 ready: 4 made now, 0 already current
 ```
@@ -1871,6 +1871,7 @@ any other setting (`platoon harness show openhands` lists them):
 | `num_retries` | `0` | The SDK's `num_retries`, which counts attempts at a model call that fails transiently: 0 and 1 make one, 5 up to five. A retry may send a call the gateway already recorded, so training keeps 0 |
 | `condenser` | `none` | `llm_summarizing` adds a summarizing condenser, the SDK's with the changes below, which condenses past 240 events, or when the gateway answers that a prompt overflows the context window |
 | `condenser_max_tokens` | `0` | Above 0, a token trigger for the summarizing condenser, which it then runs whatever `condenser` says: it also condenses before a model call whose prompt would be longer than this many tokens, as the gateway counts them |
+| `reasoning_effort` | `default` | Sent with each of the agent's model calls, its condensations' too, as `chat_template_kwargs.reasoning_effort`: the gateway renders the call with it, under a chat-template renderer, whose model's template decides what the values mean (`low`, `high`, ...). `default` sends none, so the policy renderer's own `reasoning_effort` holds |
 
 The defaults are the training settings. The step limit is the run's `max_steps` (default 30), the runner's
 `--max-iterations`: one model call of the agent each, and with the condenser, one for each condensation (below).
@@ -1946,7 +1947,7 @@ uses, and otherwise stop with exit 78 and the `platoon prepare` command for thei
 
 ```text
 platoon: what the run needs is not prepared on this site:
-  environments[harbor-openhands].harness: harness openhands@1.54.0.post1 runs from the toolchain openhands-1.54.0,
+  environments[harbor-openhands].harness: harness openhands@1.54.0.post2 runs from the toolchain openhands-1.54.0,
   which a run never builds, and it is not built there (toolchain root /shared/toolchains)
   prepare it with: platoon prepare train.yaml
 ```

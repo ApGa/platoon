@@ -316,8 +316,10 @@ def test_a_function_harness_that_a_program_of_the_environments_own_runs_keeps_th
     assert _budget_workflow()._rollout_budget_seconds(RolloutConfig(), own) == 7.0
     assert _hard_timeout_seconds({}, own, HARNESS_ROLLOUT) == 900 + OVERHEAD + 180
     assert _budget_workflow()._rollout_budget_seconds(RolloutConfig(timeout=60), own) == 60 + OVERHEAD + 120
-    # A TOML spec runs no episode program, whatever its route names: its own limits count.
-    assert harness_time_limit_s(_harness_routed("limited", harbor, program=OWN_PROGRAM), HARNESS_ROLLOUT) == 600.0
+    # A TOML spec under the default program runs directly, and its own limits count; under a program of the
+    # environment's own it is that program's root, and the program may run more after it, as for a function harness.
+    assert harness_time_limit_s(_harness_routed("limited", harbor), HARNESS_ROLLOUT) == 600.0
+    assert harness_time_limit_s(_harness_routed("limited", harbor, program=OWN_PROGRAM), HARNESS_ROLLOUT) is None
 
 
 def test_without_a_timeout_a_workers_and_an_evaluation_slots_deadline_count_the_harness_limit(harbor):

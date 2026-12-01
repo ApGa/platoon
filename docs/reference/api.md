@@ -519,7 +519,10 @@ async def run(
 ) -> AgentResult
 ```
 
-Run the root agent: `harness` (default: the route's) on `goal` (default: the instruction).
+Run the root agent: `harness` (default: the route's) on `goal` (default: the instruction), with
+`options` in place of the route's `harness_options`.  When the route's harness is a TOML spec, the root
+is that spec, launched once with `options`: `harness` may only name it, `goal` is refused, and the
+result says how the launch ended (`platoon.harness.spec_episode.SpecEpisode`).
 
 #### `EpisodeContext.grade`
 

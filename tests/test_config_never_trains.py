@@ -168,6 +168,9 @@ def test_a_spec_without_mcp_placed_local_on_harbor_is_refused_and_in_its_sandbox
         {"service": "pkg.module:Service", "harness": "mini-swe-agent"},  # a custom service may have a sandbox
         # max_depth 0 says that no agent spawns, as a spec never does: its other settings are moot
         {"service": NUMBER_SEARCH, "harness": "platoon-bash", "agents": {"max_depth": 0, "child_max_steps": 6}},
+        # a program of the entry's own runs a spec as its episode's root, and may set a table's outcome
+        {"service": "harbor", "harness": "mini-swe-agent", "program": "acme-mixed-effort"},
+        {"service": "table", "service_kwargs": ROWS, "harness": "platoon-bash", "program": "acme-table-judge"},
     ],
     ids=[
         "mcp-spec",
@@ -176,6 +179,8 @@ def test_a_spec_without_mcp_placed_local_on_harbor_is_refused_and_in_its_sandbox
         "mcp-spec-local-on-harbor",
         "custom-service",
         "mcp-spec-max-depth-0",
+        "spec-under-own-program",
+        "mcp-spec-on-table-under-own-program",
     ],
 )
 def test_configs_that_can_train_are_not_refused(entry):
@@ -187,6 +192,13 @@ def test_a_mixture_of_a_function_harness_and_a_spec_takes_no_program_for_the_spe
     assert "program 'gym' never runs: harness platoon-bash@1 is a TOML harness spec" in problem
 
 
+@pytest.mark.parametrize("program", ["gym", "gym@1", "platoon-harness"])
+def test_platoons_function_harness_programs_never_run_a_spec(program):
+    (problem,) = _problems(service="harbor", harness="mini-swe-agent", program=program)
+    assert f"program {program!r} never runs: harness mini-swe-agent@2.4.6 is a TOML harness spec" in problem
+    assert "runs function harnesses only" in problem and "a program of your own" in problem
+
+
 def test_an_entry_with_a_rollout_of_its_own_is_not_checked():
     """A rollout function of the entry's own runs its harness as it likes: only harness_rollout's rules apply here."""
 
@@ -195,5 +207,5 @@ def test_an_entry_with_a_rollout_of_its_own_is_not_checked():
     environment = EnvironmentConfig(service="table", service_kwargs=ROWS, harness="mini-swe-agent", program="gym")
     harnesses = [get_harness(ref) for ref in environment.harness_refs()]
 
-    assert len(harness_setting_problems(environment, harnesses)) == 2  # the table and the program
+    assert len(harness_setting_problems(environment, harnesses)) == 2  # no env tools on the table, and the program
     assert harness_setting_problems(environment, harnesses, harness_rollout=False) == []

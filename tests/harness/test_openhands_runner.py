@@ -194,6 +194,7 @@ def test_the_defaults_are_the_training_settings(runner, tmp_path):
         "num_retries": 0,
         "condenser": "none",
         "condenser_max_tokens": 0,
+        "reasoning_effort": "default",
     }
 
 
@@ -209,6 +210,8 @@ def test_the_flags_take_what_the_spec_renders(runner, tmp_path):
         "llm_summarizing",
         "--condenser-max-tokens",
         "104857",
+        "--reasoning-effort",
+        "low",
     ]
 
     args = runner.parse_args(required(tmp_path) + flags)
@@ -219,7 +222,7 @@ def test_the_flags_take_what_the_spec_renders(runner, tmp_path):
         5,
         "llm_summarizing",
     )
-    assert args.condenser_max_tokens == 104857
+    assert args.condenser_max_tokens == 104857 and args.reasoning_effort == "low"
 
 
 @pytest.mark.parametrize(
@@ -233,6 +236,7 @@ def test_the_flags_take_what_the_spec_renders(runner, tmp_path):
         ["--condenser-max-tokens", "-1"],
         ["--condenser-max-tokens", "0.8"],  # a token count, not a share of the context window
         ["--no-reasoning-replay"],  # the old spelling, gone with platoon-openhands-eval
+        ["--reasoning-effort", " "],  # an effort is a word the template takes, or default
     ],
 )
 def test_other_values_are_refused(runner, tmp_path, flags):
@@ -286,6 +290,28 @@ def test_the_condenser_marks_its_summary_calls_aux_on_a_copy_of_the_agents_llm(r
     assert "extra_headers" not in llm.settings  # the agent's own calls carry no kind: policy calls
 
 
+def test_a_reasoning_effort_rides_in_each_calls_chat_template_kwargs_and_its_condensers(runner, monkeypatch):
+    """The gateway renders a call with the effort its chat_template_kwargs carry; the SDK's own reasoning_effort is
+    sent only for models the SDK knows, so the runner puts it in the LLM's extra body, which a copy keeps."""
+
+    agent = runner.build_agent(3600, condenser="llm_summarizing", reasoning_effort="low")
+
+    llm, summarizer = agent.kwargs["llm"], agent.kwargs["condenser"].kwargs["llm"]
+    assert llm.settings["litellm_extra_body"] == {"chat_template_kwargs": {"reasoning_effort": "low"}}
+    assert summarizer.settings["litellm_extra_body"] == llm.settings["litellm_extra_body"]  # condensations too
+    assert "reasoning_effort" not in llm.settings
+    monkeypatch.setenv("LLM_API_KEY", "agent-key")  # the first agent took it out of the environment
+    assert "litellm_extra_body" not in runner.build_agent(3600).kwargs["llm"].settings  # default: none sent
+
+
+def test_main_passes_an_effort_other_than_default_to_the_agent(runner, tmp_path):
+    assert runner.main(required(tmp_path) + ["--reasoning-effort", "high"]) == runner.EXIT_FINISHED
+
+    (conversation,) = CONVERSATIONS
+    settings = conversation.kwargs["agent"].kwargs["llm"].settings
+    assert settings["litellm_extra_body"] == {"chat_template_kwargs": {"reasoning_effort": "high"}}
+
+
 def test_main_reports_its_settings_first_and_runs_the_conversation_with_them(runner, tmp_path, capsys):
     code = runner.main(required(tmp_path) + ["--reasoning-replay", "false", "--num-retries", "2"])
 
@@ -299,6 +325,7 @@ def test_main_reports_its_settings_first_and_runs_the_conversation_with_them(run
             "num_retries": 2,
             "condenser": "none",
             "condenser_max_tokens": 0,
+            "reasoning_effort": "default",
         }
     )
     assert json.loads(lines[-1].removeprefix("openhands: "))["status"] == "finished"

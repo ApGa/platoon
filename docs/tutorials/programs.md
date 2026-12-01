@@ -41,7 +41,7 @@ the episode an `error` outcome, which never trains as reward 0.
 | `config` | The rollout config (in training, `train.workflow_config.rollout_config`) |
 | `route` | The environment entry as the rollout sees it: harness, `harness_options`, `agents`, `program`, `program_options` |
 | `root` | The root agent's record: its `misc`, `result` and calls |
-| `run(harness=None, *, goal=None, options=None)` | Run the root agent once (default: the route's harness, on the instruction) and return its `AgentResult` |
+| `run(harness=None, *, goal=None, options=None)` | Run the root agent once (default: the route's harness, on the instruction, with `options` in place of the entry's `harness_options`) and return its `AgentResult`; for a TOML spec, launch the spec ([below](#programs-over-a-toml-spec)) |
 | `grade()` | Grade the session, failing closed (a run that crashed or timed out gets its untrainable outcome) |
 | `add_finalizer(fn)` | Run `fn(collection)` (sync or async) on the rollout's `TrajectoryCollection` once it is built |
 | `judge_endpoint()` | An OpenAI-compatible endpoint on a `judge` agent under the root: recorded for audit, never trained |
@@ -251,10 +251,70 @@ def reward_parts(trajectory: dict[str, Any]) -> tuple[float, dict[str, float]]:
 A reward processor decides the training reward, so it must return the shaped `trajectory["reward"]`; one that
 returns `reward/success` would undo the shaping.
 
+## Programs over a TOML spec
+
+An environment whose harness is a TOML spec (a CLI agent such as `openhands` or `mini-swe-agent`) runs it directly
+under the default program, `single`. Under any other program the spec is the root of the program's episode, so a
+program can choose, rollout by rollout, how the CLI agent runs: here, a reasoning effort for each rollout of a group,
+so that one group compares efforts on the same task.
+
+```python
+from dataclasses import dataclass, field
+import random
+
+import platoon as pt
+
+
+@dataclass(frozen=True)
+class MixedEffort:
+    # How often each effort is drawn: a group of 8 then mixes them.
+    efforts: dict[str, int] = field(default_factory=lambda: {"high": 2, "medium": 1, "low": 1})
+
+
+@pt.program("mixed-effort", options=MixedEffort)
+async def mixed_effort(ep: pt.EpisodeContext[MixedEffort]) -> pt.Outcome:
+    rng = random.Random(ep.root.rollout_id)  # one draw per rollout
+    effort = rng.choices(list(ep.options.efforts), weights=list(ep.options.efforts.values()))[0]
+    ep.root.misc["reasoning_effort"] = effort
+    await ep.run(options={**ep.route.harness_options, "reasoning_effort": effort})
+    return await ep.grade()
+```
+
+```yaml
+environments:
+  - name: coding
+    service: harbor
+    service_kwargs: {dataset: hf://my-org/coding-tasks@<commit>}
+    harness: openhands
+    package: efficiency                 # registers mixed-effort
+    program: mixed-effort
+    program_options: {efforts: {high: 2, medium: 1, low: 1}}
+```
+
+`openhands` sends its `reasoning_effort` option with each model call as `chat_template_kwargs.reasoning_effort`, and
+the gateway renders the call with it under platoon's chat-template renderer (`renderer_name: chat_template` or one of
+its aliases), whose model's template decides what each value means; a renderer that takes no effort ignores it, and
+the gateway logs that. A spec root differs from a function harness's in three ways:
+
+- **`ep.run(options=...)` launches the entry's own spec once**, with `options` in place of the entry's
+  `harness_options` (keep the entry's with `{**ep.route.harness_options, ...}`); the spec checks them, and options it
+  does not take end the rollout as a `harness_config` error. `run()` returns an `AgentResult` (`completed`, `timeout`
+  or `error`) and `ep.harness_result` holds the runner's result: its exit code, final message and logs. `harness=` may
+  name only the entry's spec, whose toolchain and sandbox needs were prepared before the session opened, and `goal=`
+  is refused: a spec reads its session's instruction.
+- **`ep.grade()` follows the spec's failure rules**, as `single` does: a launch that could not run, a timeout, a
+  crash, a gateway step budget or an overflowed context window ends the rollout as it would under `single`.
+- **A spec spawns no subagents**, so `behavior_judge` judges nothing and `agents` settings other than `root_role` are
+  refused when the config loads. `judge_endpoint()`, finalizers, `snapshot()`, `options` and `draw` work as for a
+  function harness; a judge the program opens is the program's, which the harness's key never reaches.
+
+`gym` and `platoon-harness` run function harnesses only, and an entry whose harness is a spec cannot name them.
+
 ## Reference
 
-- **The root runs once.** A second `ep.run()` raises. Programs run function harnesses (`@pt.harness`); an
-  environment whose harness is a TOML spec runs it directly, without a program.
+- **The root runs once.** A second `ep.run()` raises. An environment whose harness is a TOML spec runs it directly
+  under `single`, and as the root of any other program's episode ([Programs over a TOML
+  spec](#programs-over-a-toml-spec)).
 - **Failures.** A program that raises gives an `error` outcome (failure kind `unexpected:<Type>`); a finalizer that
   raises gives one with failure kind `finalizer:<Type>`, and the rollout's trajectories are rebuilt untrainable. A
   rollout parses the program's options again before the program runs, and options it does not take, which only a

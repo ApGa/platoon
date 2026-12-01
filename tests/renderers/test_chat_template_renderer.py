@@ -85,6 +85,12 @@ def test_aliases_are_the_chat_template_renderer_with_presets(tokenizer, tokenize
         "preserve_thinking": False,
         "reasoning_effort": "medium",
     }
+    # A request's effort (its chat_template_kwargs) wins over the renderer's, for that call only.
+    assert medium.template_kwargs(reasoning_effort="low")["reasoning_effort"] == "low"
+    assert medium.reasoning_effort == "medium"
+    plain = cases.build_renderer(tokenizer, "qwen3_6_preserve_thinking", {})
+    assert "reasoning_effort" not in plain.template_kwargs()
+    assert plain.template_kwargs(reasoning_effort="high")["reasoning_effort"] == "high"
     with pytest.raises(ValueError, match="does not support"):
         cases.build_renderer(tokenizer, "qwen3_6_preserve_thinking", {"no_such_setting": 1})
 
@@ -92,7 +98,7 @@ def test_aliases_are_the_chat_template_renderer_with_presets(tokenizer, tokenize
 def test_gateway_contract_signatures(renderer):
     """ModelGateway routes on these parameter names; **kwargs would send it down the cookbook branch."""
     build = inspect.signature(renderer.build_generation_prompt).parameters
-    assert {"tools", "enable_thinking", "preserve_thinking"} <= set(build)
+    assert {"tools", "enable_thinking", "preserve_thinking", "reasoning_effort"} <= set(build)
     assert not any(p.kind is inspect.Parameter.VAR_KEYWORD for p in build.values())
     assert {"tools", "enable_thinking"} <= set(inspect.signature(renderer.parse_response).parameters)
     assert renderer.has_extension_property is False

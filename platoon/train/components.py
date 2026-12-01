@@ -1218,10 +1218,10 @@ def harness_time_limit_s(task: Task, rollout: str | None) -> float | None:
     ``rollout`` is the reference of the rollout function that runs the task; a mixture's runs it with the rollout
     its route names (:data:`MIXTURE_ROLLOUTS`).  Only platoon's harness rollout (:data:`HARNESS_ROLLOUT`) caps a
     harness with these limits, so a rollout of the environment's own, which runs its harness as it likes, gets None,
-    as does a harness that neither limits.  So does a function harness that an episode program of the environment's
-    own runs (any but :data:`PLATOON_PROGRAMS`), which may run more after the root agent, such as judges, that no
-    limit bounds.  A spec or service that cannot say is logged once and limits nothing: then the other limit counts,
-    or none, and the deadline is never shorter than the harness's time."""
+    as does a harness that neither limits.  So does a harness, a function or a TOML spec, that an episode program of
+    the environment's own runs (any but :data:`PLATOON_PROGRAMS`), which may run more after the root agent, such as
+    judges, that no limit bounds.  A spec or service that cannot say is logged once and limits nothing: then the other
+    limit counts, or none, and the deadline is never shorter than the harness's time."""
 
     if rollout is None or not isinstance(getattr(task, "misc", None), Mapping):  # nothing to go by
         return None
@@ -1231,9 +1231,9 @@ def harness_time_limit_s(task: Task, rollout: str | None) -> float | None:
     named_by = MIXTURE_ROLLOUTS.get(rollout)
     if (getattr(route, named_by) if named_by is not None else rollout) != HARNESS_ROLLOUT:
         return None
-    is_spec, spec_timeout = _spec_limit(route.harness)
-    if not is_spec and route.program not in PLATOON_PROGRAMS:  # a TOML spec runs no episode program
+    if route.program not in PLATOON_PROGRAMS:  # a program of the environment's own, over a function or a spec
         return None
+    is_spec, spec_timeout = _spec_limit(route.harness)
     if is_spec and route.harness_timeout_s is not None:
         spec_timeout = route.harness_timeout_s
     agent = _ask_service(

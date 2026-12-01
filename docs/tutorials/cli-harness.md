@@ -312,14 +312,15 @@ started.
 | `keep` | keep them everywhere |
 | `disable` | turn them off everywhere; an error, before any rollout, for a spec without a `disable` knob |
 
-A spec runs as one agent with no episode program, and its own tools act where it runs. `platoon train`, `eval` and
-`rollout` therefore refuse an environment entry whose rollouts could never train, with exit code 78 before they
-list any task:
+A spec runs as one agent, and its own tools act where it runs: directly under the default program, `single`, and
+under a program of your own as the root of its episode, which the program launches with options of its choosing
+([Programs over a TOML spec](programs.md#programs-over-a-toml-spec)). `platoon train`, `eval` and `rollout` refuse
+an environment entry whose rollouts could never train, with exit code 78 before they list any task:
 
-- a spec on `service: table`, whose sessions have no grader: only a program sets a table's outcome, so every
-  rollout would be `invalid` (`self_grade`);
-- a spec with a `program` other than `single`, or with `agents` settings, which apply only to function harnesses
-  (`agents.max_depth: 0`, which says that no agent spawns, is accepted);
+- a spec on `service: table` under `single`, whose sessions have no grader: only a program of your own sets a
+  table's outcome, so every rollout would be `invalid` (`self_grade`);
+- a spec under `gym` or `platoon-harness`, which run function harnesses only, or with `agents` settings, which apply
+  only to function harnesses (`agents.max_depth: 0`, which says that no agent spawns, is accepted);
 - a spec without `[mcp]` on an environment without task sandboxes (`service: table`, `python://` and `ors+http://`
   ORS services), or placed `local` on Harbor: neither its own tools nor any env tool reach the environment, so every
   rollout would score 0 (`no_submit`), or on Harbor be graded on a sandbox it never acted in.
