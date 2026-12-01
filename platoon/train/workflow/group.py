@@ -710,6 +710,7 @@ class GroupRolloutWorkflow:
                 mem_available_floor_bytes=settings.worker_mem_available_floor_bytes,
                 start_method=settings.worker_start_method,
                 preload=self.worker_preload,
+                worker_nodes=settings.worker_nodes or None,
             )
         return self._supervisor
 
