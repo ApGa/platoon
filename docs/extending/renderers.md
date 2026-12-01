@@ -81,7 +81,9 @@ OpenAI-format messages unchanged, and the tools as OpenAI function tools; otherw
 to tinker-cookbook's format and puts the tools into the system message with `create_conversation_prefix_with_tools`.
 Either way each tool is a plain function of the name, description and parameters the request gave, whatever the
 dialect: every other field is left out, and a tool without a schema gets `{"type": "object", "properties": {}}`.
-Other keyword parameters of `build_generation_prompt` receive the matching per-request `chat_template_kwargs`.
+The keyword parameters `enable_thinking` and `preserve_thinking` (booleans) and `reasoning_effort` (a string) of
+`build_generation_prompt`, when it takes them, receive the request's `chat_template_kwargs` of those names; a
+renderer that takes none of them renders the call without them, and the gateway logs that.
 
 ### 2. Register it in every process
 

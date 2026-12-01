@@ -33,7 +33,7 @@ SNAPSHOT = Path(
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "openhands" / "replay.json.gz"
 # A directory holding the toolchain `platoon toolchain build openhands` built (openhands-1.54.0).
 TOOLCHAINS = os.environ.get("PLATOON_TEST_TOOLCHAINS")
-HARNESS = "openhands@1.54.0.post1"
+HARNESS = "openhands@1.54.0.post2"
 
 
 def toolchain_ready(name: str) -> bool:
@@ -91,14 +91,13 @@ class ScriptedPolicy:
         ]
 
     async def sample_async(self, *, prompt, sampling_params, num_samples):
-        import tinker
+        from platoon.testing import sample_response
 
         text = self.script.pop(0) if self.script else turn("Nothing is left to do.", text="Done.")
         tokens = self.tokens(text)
         self.prompts.append(prompt.to_ints())
         self.completions.append(tokens)
-        sequence = {"stop_reason": "stop", "tokens": tokens, "logprobs": [-0.5] * len(tokens)}
-        return tinker.types.SampleResponse.model_validate({"sequences": [sequence], "type": "sample"})
+        return sample_response(tokens, logprob=-0.5)
 
     def sample(self, **kwargs):
         raise AssertionError("the gateway samples asynchronously")

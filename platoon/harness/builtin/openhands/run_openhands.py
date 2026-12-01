@@ -3,7 +3,7 @@
 The ``openhands`` spec copies this file into the agent's state directory and runs it with its toolchain's own
 interpreter (``{toolchain}/bin/python3 -I``), so it needs the pinned SDK of that toolchain and nothing else.  The
 spec's options reach it as flags (``--reasoning-replay``, ``--llm-timeout``, ``--num-retries``, ``--condenser``,
-``--condenser-max-tokens``).
+``--condenser-max-tokens``, ``--reasoning-effort``).
 
 The agent is the one Harbor's ``openhands-sdk`` adapter evaluates: the Terminal, FileEditor and TaskTracker tools
 plus the SDK's own finish and think tools, the SDK's default system prompt, and the task's working directory as its
@@ -59,6 +59,14 @@ model it does not know, which is below a Qwen chat template's count by about a t
 half on numbers (Qwen's tokenizers split numbers into single digits).  A prompt the estimate undercounts can then
 pass N, and the overflow fallback still condenses.  Without a token trigger nothing counts tokens, as before.
 
+``--reasoning-effort EFFORT``, other than ``default``, sends ``chat_template_kwargs: {"reasoning_effort": EFFORT}``
+with each of the agent's model calls (the LLM's ``litellm_extra_body``, which its condenser's copy keeps, so a
+condensation samples at the same effort).  The gateway renders such a call with the effort, for a renderer that takes
+it (platoon's chat-template renderer, which hands it to the model's chat template): an episode program can then run
+one rollout of a policy at ``low`` and the next at ``high`` (``ep.run(options={"reasoning_effort": ...})``).  The
+SDK's own ``reasoning_effort`` is not it: the SDK sends that only for models it knows, never for the gateway's.
+``default`` sends nothing, so the renderer's own setting holds.
+
 Model endpoint: ``LLM_MODEL``, ``LLM_BASE_URL`` and ``LLM_API_KEY`` (the agent key).  Exit codes: 0 the agent
 finished, 3 it reached ``--max-iterations``, 4 the SDK found it stuck in a loop (both policy outcomes, which the
 spec grades), 1 anything else.  The first line it prints is its settings, as ``openhands: settings {json}``.
@@ -97,6 +105,8 @@ if TYPE_CHECKING:
 
 EXIT_FINISHED, EXIT_ERROR, EXIT_ITERATION_LIMIT, EXIT_STUCK = 0, 1, 3, 4
 CONDENSERS = ("none", "llm_summarizing")
+# --reasoning-effort that sends none: the renderer's own setting holds.
+DEFAULT_EFFORT = "default"
 # platoon's call-kind header (``platoon.harness.agent.CALL_KIND_HEADER``: the runner imports nothing of platoon), with
 # which the condenser marks its summary calls ``aux``.
 CALL_KIND_HEADER = "X-Platoon-Call-Kind"
@@ -471,11 +481,15 @@ def build_agent(
     num_retries: int = 0,
     condenser: str = "none",
     condenser_max_tokens: int = 0,
+    reasoning_effort: str | None = None,
 ) -> Agent:
     if condenser_max_tokens:  # the trigger counts prompts as the gateway renders them
         llm_class = CountedReplayLLM if replay else CountedLLM
     else:
         llm_class = ReplayLLM if replay else LLM
+    # The effort rides in the request body's chat_template_kwargs, which the gateway hands its renderer; only with one,
+    # so that the defaults build the LLM they always did.
+    effort = {"litellm_extra_body": {"chat_template_kwargs": {"reasoning_effort": reasoning_effort}}}
     llm = llm_class(
         model=os.environ["LLM_MODEL"],
         base_url=os.environ["LLM_BASE_URL"],
@@ -487,6 +501,7 @@ def build_agent(
         # Replay sends each turn as text, as it was sampled: list content would change the prefix.  Without replay,
         # the SDK serializes the messages as it does for Harbor's adapter (text parts as a list).
         force_string_serializer=True if replay else None,
+        **(effort if reasoning_effort else {}),
     )
     tools = [Tool(name=TerminalTool.name), Tool(name=FileEditorTool.name), Tool(name=TaskTrackerTool.name)]
     context = AgentContext(skills=[], load_user_skills=False, load_public_skills=False)
@@ -560,6 +575,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="condense when the next prompt would be longer than this many tokens, as the gateway counts them "
         "(runs the summarizing condenser); 0: no token trigger",
     )
+    parser.add_argument(
+        "--reasoning-effort",
+        default=DEFAULT_EFFORT,
+        help="sent with each model call as chat_template_kwargs.reasoning_effort, for the model's chat template "
+        f"({DEFAULT_EFFORT}: none sent, the renderer's own setting holds)",
+    )
     args = parser.parse_args(argv)
     if args.max_iterations < 1:
         parser.error("--max-iterations must be at least 1")
@@ -567,6 +588,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--llm-timeout must be at least 1 and --num-retries at least 0")
     if args.condenser_max_tokens < 0:
         parser.error("--condenser-max-tokens must be at least 0")
+    if not args.reasoning_effort.strip():
+        parser.error(f"--reasoning-effort must be an effort the model's template takes, or {DEFAULT_EFFORT}")
     return args
 
 
@@ -581,6 +604,7 @@ def settings(args: argparse.Namespace) -> dict[str, object]:
         "num_retries": args.num_retries,
         "condenser": "llm_summarizing" if args.condenser_max_tokens else args.condenser,
         "condenser_max_tokens": args.condenser_max_tokens,
+        "reasoning_effort": args.reasoning_effort,
     }
 
 
@@ -598,6 +622,7 @@ def main(argv: list[str] | None = None) -> int:
             num_retries=args.num_retries,
             condenser=args.condenser,
             condenser_max_tokens=args.condenser_max_tokens,
+            reasoning_effort=None if args.reasoning_effort == DEFAULT_EFFORT else args.reasoning_effort,
         ),
         workspace=os.getcwd(),
         max_iteration_per_run=args.max_iterations,

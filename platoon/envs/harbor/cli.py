@@ -23,7 +23,7 @@ from __future__ import annotations
 import json
 import sys
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
@@ -343,6 +343,7 @@ class _ImageTarget:
     cache: Path
     image_map: Path | None  # the map's file: None for a lock file given no --image-map
     provider: str | None = None  # an entry's sandbox provider
+    provider_options: Mapping[str, Any] = field(default_factory=dict)  # the entry's provider_options
 
     @property
     def where(self) -> str:
@@ -404,7 +405,14 @@ def _image_targets(
             except LockError as exc:
                 raise ConfigError(f"environments[{label}]: {exc}") from exc
         targets.append(
-            _ImageTarget(label, dataset_lock, locked.cache, service.task_images.path, provider=service.provider_name)
+            _ImageTarget(
+                label,
+                dataset_lock,
+                locked.cache,
+                service.task_images.path,
+                provider=service.provider_name,
+                provider_options=service.provider_options,
+            )
         )
     if not targets:
         raise ConfigError(f"{config}: no Harbor environment entry has a lock")
@@ -543,7 +551,9 @@ def images_build(
         keys = [name for name in wanted if name in plans[id(target)]] if wanted else None
         if keys == []:
             continue
-        chosen = builder or ("oci" if target.label is None else provider_builder(target.provider or ""))
+        chosen = builder or (
+            "oci" if target.label is None else provider_builder(target.provider or "", target.provider_options)
+        )
         if chosen is None:
             raise ConfigError(
                 f"{target.where}the {target.provider} provider has no builder of its own: for a provider that pulls "

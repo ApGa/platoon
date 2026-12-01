@@ -20,7 +20,11 @@ service and the harness drawn for the task:
   program that raises, or options it does not take, is an ``error`` outcome,
   never a score.
 * a **TOML spec** runs through ``HarnessRunner`` where the env wants it, with
-  the placement and built-in tool settings.  Before the session opens, the
+  the placement and built-in tool settings: directly under the default program,
+  ``single``, and under any other as the root of a :class:`SpecEpisode`
+  (:mod:`platoon.harness.spec_episode`), which the program launches with
+  ``ep.run(options=...)``, grades with the spec's failure rules, and finalizes
+  as it would a function harness's episode.  Before the session opens, the
   rollout works out what the spec needs from the task sandbox
   (``SessionNeeds``): the gateway's Unix socket, which a sandbox without a
   network reaches through a route; the spec's named toolchain, staged on this
@@ -39,7 +43,7 @@ import logging
 import re
 import shutil
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, TypeVar, runtime_checkable
@@ -272,6 +276,12 @@ async def run_harness_rollout(
         )
     spec = harness
     runner = runner or HarnessRunner(logs_dir=Path(config.output_dir) / "harness")
+    from platoon.programs import is_default_program
+
+    if not is_default_program(route.program):
+        return await _run_spec_program_rollout(
+            task, config, route=route, spec=spec, service=service, gateway=gateway, runner=runner, rollout_id=rollout_id
+        )
 
     async with contextlib.AsyncExitStack() as cleanup:
         setup = await HarnessSetup.prepare(spec, route=route, service=service, gateway=gateway)
@@ -290,6 +300,7 @@ async def run_harness_rollout(
             role=root_role_of(route),
         )
         set_judges(root, config)
+        set_stop_on_truncation(root, config)
         # MCP tool plane: a spec with [mcp] enabled gets the env session's tools at the root's MCP endpoint.
         mcp_url = gateway.serve_tools(root, session) if spec.mcp.enabled else None
         outcome, result, placement = await _run_and_grade(
@@ -347,6 +358,7 @@ async def _run_function_rollout(
         )
         root.max_steps = task.max_steps if task.max_steps is not None else config.max_steps
         set_judges(root, config)
+        set_stop_on_truncation(root, config)
         runtime = InlineRuntime(
             gateway=model_gateway,
             base_url=base_url,
@@ -396,6 +408,141 @@ async def _run_function_rollout(
     }
     if config.verbose:
         logger.info("harness rollout %s (%s, %s): %s", rollout_id, harness.ref, route.program, outcome.status)
+    return collection.to_dict() if config.return_dict else collection
+
+
+async def _run_spec_program_rollout(
+    task: Task,
+    config: RolloutConfig,
+    *,
+    route: EnvironmentRoute,
+    spec: HarnessSpec,
+    service: EnvironmentService,
+    gateway: RolloutGateway[Any],
+    runner: HarnessRunner,
+    rollout_id: str,
+) -> dict[str, Any] | TrajectoryCollection:
+    """Run a TOML spec as the root of the route's episode program (any but ``single``,
+    :func:`~platoon.programs.is_default_program`).
+
+    The spec's run is prepared as for ``single`` (its toolchain, the session's needs, the gateway's socket), and its
+    root agent opens as a spec's does; the program then gets a :class:`~platoon.harness.spec_episode.SpecEpisode`,
+    whose ``run`` launches the spec through what ``single`` runs (:func:`_launch_spec`) and whose ``grade`` applies the
+    spec's failure rules (:func:`_spec_outcome`).  The collection is built, finalized and audited as a function
+    harness's episode is (:func:`_run_function_rollout`): a program that raises, options it does not take, or a
+    finalizer that raises is an ``error`` outcome, never a score.
+    """
+
+    from platoon.gateway.trace import attach_judge_audit, build_trajectory_collection
+    from platoon.harness.inline import InlineRuntime
+    from platoon.harness.spec_episode import SpecEpisode, SpecLaunch
+    from platoon.programs import resolve_program
+
+    model_gateway = getattr(gateway, "model_gateway", None)
+    if model_gateway is None:
+        raise TypeError(
+            f"Harness {spec.ref} under program {route.program} needs an in-process model gateway (EmbeddedGateway)"
+        )
+    async with contextlib.AsyncExitStack() as cleanup:
+        setup = await HarnessSetup.prepare(spec, route=route, service=service, gateway=gateway)
+        cleanup.callback(setup.close)
+        session = await open_session(service, task, rollout_id=rollout_id, needs=setup.needs)
+        cleanup.push_async_callback(_quietly, session.close, f"close env session of {rollout_id}")
+        cleanup.push_async_callback(_quietly, gateway.stop, f"stop gateway of {rollout_id}")
+        base_url = await gateway.start()
+        if setup.socket_path is not None:  # only for a gateway that serves Unix sockets (HarnessSetup.prepare)
+            serve_unix = getattr(gateway, "serve_unix")
+            await serve_unix(setup.socket_path, rollout_id=rollout_id)
+        root = gateway.open_agent(
+            rollout_id=rollout_id,
+            trajectory_id=str(uuid.uuid4()),
+            sampling=rollout_sampling(config),
+            role=root_role_of(route),
+        )
+        set_judges(root, config)
+        set_stop_on_truncation(root, config)
+        runtime = InlineRuntime(
+            gateway=model_gateway,
+            base_url=base_url,
+            agents=route.agents,
+            verifiers_enabled=bool(config.enable_subagent_verifiers),
+            on_context_overflow=route.on_context_overflow,
+            on_harness_exit=route.on_harness_exit,
+        )
+
+        def serve_tools(transform: Callable[..., Any] | None) -> str | None:
+            # The program's tool_transform, when it set one, rewrites the root's listing; the gateway then serves it.
+            if transform is not None:
+                from platoon.gateway.mcp import bind_agent_tools
+
+                bind_agent_tools(model_gateway, root, session, transform=transform)
+            return gateway.serve_tools(root, session)
+
+        async def launch(options: Mapping[str, Any], mcp_url: str | None) -> SpecLaunch:
+            result, failed, placement = await _launch_spec(
+                runner, spec, session, root, base_url, route, config, mcp_url=mcp_url, setup=setup, options=options
+            )
+            return SpecLaunch(result=result, failed=failed, placement=placement)
+
+        async def judge(result: HarnessResult) -> Outcome:
+            return await _spec_outcome(spec, session, root, route, result)
+
+        episode = SpecEpisode(
+            spec=spec,
+            launch=launch,
+            judge=judge,
+            serve_tools=serve_tools,
+            task=task,
+            session=session,
+            config=config,
+            route=route,
+            runtime=runtime,
+            root=root,
+        )
+        try:
+            program = resolve_program(route.program)
+            try:  # the route's options, parsed again here against the program's schema: what ep.options gives
+                episode.options = program.parse_options(route.program_options)
+            except ValueError as exc:  # checked when the config loaded; a route built past that check gets here
+                refused = "; ".join(getattr(exc, "problems", None) or [str(exc)])
+                outcome = Outcome.infra("program_options", reason=f"program {route.program}: {refused}")
+            else:
+                outcome = await program.fn(episode)
+            if not isinstance(outcome, Outcome):
+                raise TypeError(f"Program {route.program!r} returned {type(outcome).__name__}, not an Outcome")
+        except HarnessSpecError as exc:  # its harness cannot run with this run's settings: a config error, not a crash
+            logger.error("episode program %s cannot run its harness: %s", route.program, exc)
+            outcome = Outcome.infra("harness_config", reason=str(exc))
+        except Exception as exc:
+            logger.exception("episode program %s failed", route.program)
+            outcome = Outcome.infra(f"unexpected:{type(exc).__name__}", reason=f"program {route.program}: {exc}")
+        root.outcome = outcome
+        agents = model_gateway.agents(rollout_id)
+        traced_task = _recorded_task(task, session)
+        collection = build_trajectory_collection(agents, task=traced_task, outcome=outcome)
+        try:
+            await episode.finalize(collection)
+        except Exception as exc:
+            logger.exception("a finalizer of program %s failed", route.program)
+            outcome = Outcome.infra(f"finalizer:{type(exc).__name__}", reason=str(exc))
+            collection = build_trajectory_collection(agents, task=traced_task, outcome=outcome)
+        attach_judge_audit(collection, model_gateway.agents(rollout_id))
+        model_gateway.close_rollout(rollout_id)
+
+    result = episode.harness_result
+    root_trajectory = collection.trajectories[root.trajectory_id]
+    root_trajectory.misc[HARNESS_MISC_KEY] = {
+        "spec": spec.ref,
+        "placement": episode.placement,
+        "exit_code": result.exit_code if result else None,
+        "timed_out": result.timed_out if result else False,
+        "logs_path": result.logs_path if result else None,
+        "program": route.program,
+    }
+    if result is not None and result.final_message is not None:
+        root_trajectory.finish_message = result.final_message
+    if config.verbose:
+        logger.info("harness rollout %s (%s, %s): %s", rollout_id, spec.ref, route.program, outcome.status)
     return collection.to_dict() if config.return_dict else collection
 
 
@@ -482,7 +629,34 @@ async def _run_and_grade(
     gateway step budget its ``aux`` calls too, which the budget does not count.
     """
 
-    from platoon.harness.inline import agent_timeout, crash_outcome
+    options = route.harness_options
+    result, failed, placement = await _launch_spec(
+        runner, spec, session, root, base_url, route, config, mcp_url=mcp_url, setup=setup, options=options
+    )
+    if failed is not None:
+        return failed, None, placement
+    assert result is not None
+    return await _spec_outcome(spec, session, root, route, result), result, placement
+
+
+async def _launch_spec(
+    runner: HarnessRunner,
+    spec: HarnessSpec,
+    session: EnvSession,
+    root: AgentEndpoint,
+    base_url: str,
+    route: EnvironmentRoute,
+    config: RolloutConfig,
+    *,
+    mcp_url: str | None = None,
+    setup: HarnessSetup | None = None,
+    options: Mapping[str, Any] | None = None,
+) -> tuple[HarnessResult | None, Outcome | None, str]:
+    """Run the harness once, with ``options`` (its ``harness_options``): its result, or the outcome of a launch that
+    could not run (a setup error, a ``harness_config`` error for a spec that cannot launch with these settings, or an
+    unexpected one), and where it ran.  :func:`_run_and_grade` says what bounds it and limits its calls."""
+
+    from platoon.harness.inline import agent_timeout
 
     setup = setup or HarnessSetup()
     placement = route.placement
@@ -502,40 +676,55 @@ async def _run_and_grade(
             placement=placement,
             builtins=route.builtins,
             timeout_s=agent_timeout(config, session),
+            harness_timeout_s=route.harness_timeout_s,
             max_steps=max_steps,
             mcp_url=mcp_url,
             toolchain=setup.toolchain_path(placement),
-            options=route.harness_options,
+            options=options,
         )
     except HarnessSetupError as exc:
-        return Outcome.infra("harness_setup", reason=str(exc)), None, placement
+        return None, Outcome.infra("harness_setup", reason=str(exc)), placement
     except HarnessSpecError as exc:  # the spec cannot launch with this run's settings: a config error, not a crash
         logger.error("harness %s cannot launch: %s", spec.ref, exc)
-        return Outcome.infra("harness_config", reason=str(exc)), None, placement
+        return None, Outcome.infra("harness_config", reason=str(exc)), placement
     except Exception as exc:
         logger.exception("harness %s failed to run", spec.ref)
-        return Outcome.infra(f"unexpected:{type(exc).__name__}", reason=str(exc)), None, placement
+        return None, Outcome.infra(f"unexpected:{type(exc).__name__}", reason=str(exc)), placement
+    return result, None, placement
+
+
+async def _spec_outcome(
+    spec: HarnessSpec, session: EnvSession, root: AgentEndpoint, route: EnvironmentRoute, result: HarnessResult
+) -> Outcome:
+    """The outcome of a launch that ran: a timeout or crash follows the route's ``on_harness_exit``, a run the gateway's
+    step budget ended and that exited cleanly is graded with reason ``budget``, one that died of an overflowed context
+    window follows ``on_context_overflow``, and the rest is the session's grade."""
+
+    from platoon.harness.inline import crash_outcome, truncation_outcome
+
+    if getattr(root, "truncation_stopped", False):
+        return truncation_outcome()
     if result.timed_out:
         if route.on_harness_exit.timeout == "grade":
-            return await _grade(session, reason="agent_timeout"), result, placement
-        return Outcome(status="timeout", reason="agent_timeout"), result, placement
+            return await _grade(session, reason="agent_timeout")
+        return Outcome(status="timeout", reason="agent_timeout")
     if spec.exit_status(result.exit_code) == "completed" and getattr(root, "budget_exhausted", False):
         # The gateway ended the run at the step budget: a graded policy outcome, like a harness's own step limit.
-        return await _grade(session, reason="budget"), result, placement
+        return await _grade(session, reason="budget")
     if spec.exit_status(result.exit_code) == "error":
         reason = f"{spec.ref} exited with code {result.exit_code}"
         if getattr(root, "context_overflows", 0):
             # The harness died because the policy filled its context window: a policy failure, not an infra one.
             if route.on_context_overflow == "exclude":
-                return Outcome.infra("context_overflow", reason=reason), result, placement
-            return await _grade(session, reason="context_overflow"), result, placement
+                return Outcome.infra("context_overflow", reason=reason)
+            return await _grade(session, reason="context_overflow")
         failed, grade_reason = crash_outcome(
             route.on_harness_exit, reason=reason, gateway_errors=getattr(root, "gateway_errors", 0)
         )
         if failed is not None:
-            return failed, result, placement
-        return await _grade(session, reason=grade_reason), result, placement
-    return await _grade(session), result, placement
+            return failed
+        return await _grade(session, reason=grade_reason)
+    return await _grade(session)
 
 
 def _cap_calls(spec: HarnessSpec, root: AgentEndpoint, max_steps: int | None) -> None:
@@ -594,3 +783,10 @@ def set_judges(root: Any, config: RolloutConfig) -> None:
 
     if hasattr(root, "judges"):
         root.judges = bool(getattr(config, "judges", True))
+
+
+def set_stop_on_truncation(root: Any, config: RolloutConfig) -> None:
+    """Give the root agent the rollout's ``stop_on_truncation`` setting, which non-judge subagents inherit."""
+
+    if hasattr(root, "stop_on_truncation"):
+        root.stop_on_truncation = bool(getattr(config, "stop_on_truncation", True))

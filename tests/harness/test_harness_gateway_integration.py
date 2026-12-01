@@ -16,8 +16,6 @@ platoon_gateway = pytest.importorskip("platoon.gateway")
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
-import tinker  # noqa: E402
-
 from platoon.config_defs import RolloutConfig  # noqa: E402
 from platoon.task import Task  # noqa: E402
 from platoon.testing import TOY_MODEL_NAME, TOY_TOKENIZER_DIR, toy_tokenizer  # noqa: E402
@@ -48,11 +46,12 @@ class ScriptedSampler:
     sampling_params: list[Any] = field(default_factory=list)
 
     async def sample_async(self, *, prompt, sampling_params, num_samples):
+        from platoon.testing import sample_response
+
         self.prompts.append(prompt)
         self.sampling_params.append(sampling_params)
         tokens = self.tokenizer.encode(self.script.pop(0) + "<|im_end|>", add_special_tokens=False)
-        sequence = {"stop_reason": "stop", "tokens": tokens, "logprobs": [-0.5] * len(tokens)}
-        return tinker.types.SampleResponse.model_validate({"sequences": [sequence], "type": "sample"})
+        return sample_response(tokens, logprob=-0.5)
 
     def sample(self, **kwargs):
         raise AssertionError("the gateway samples asynchronously")

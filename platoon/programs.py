@@ -59,6 +59,14 @@ SNAPSHOT_REASON = "snapshot"
 DRAW_KEY = "platoon_draw"
 
 
+def is_default_program(ref: str | None) -> bool:
+    """Whether a route's program is the default, ``single``, pinned or not (``single@1``): an entry whose harness is a
+    TOML spec then runs it directly, as it always did; under any other program the spec is the root of the program's
+    episode (:class:`platoon.harness.spec_episode.SpecEpisode`)."""
+
+    return (ref or DEFAULT_PROGRAM).partition("@")[0] == DEFAULT_PROGRAM
+
+
 @dataclass(frozen=True)
 class DrawInfo:
     """The run and the training draw an episode belongs to (``ctx.draw``), when its trainer asks for them (RFC 0021's
@@ -133,7 +141,10 @@ class EpisodeContext(Protocol[OptionsT]):
         goal: str | None = None,
         options: Mapping[str, Any] | None = None,
     ) -> AgentResult:
-        """Run the root agent: ``harness`` (default: the route's) on ``goal`` (default: the instruction)."""
+        """Run the root agent: ``harness`` (default: the route's) on ``goal`` (default: the instruction), with
+        ``options`` in place of the route's ``harness_options``.  When the route's harness is a TOML spec, the root
+        is that spec, launched once with ``options``: ``harness`` may only name it, ``goal`` is refused, and the
+        result says how the launch ended (:class:`platoon.harness.spec_episode.SpecEpisode`)."""
         ...
 
     async def grade(self) -> Outcome:
@@ -472,7 +483,10 @@ class Episode:
             raise ValueError("No harness to run: the route names none and run() got none")
         resolved = get_harness(ref)
         if not isinstance(resolved, FunctionHarness):
-            raise TypeError(f"EpisodeContext.run runs function harnesses; {resolved.ref} is a TOML spec")
+            raise TypeError(
+                f"EpisodeContext.run runs a function harness here; {resolved.ref} is a TOML spec, which runs as the "
+                "root of an entry whose harness it is"
+            )
         self.harness_ref = resolved.ref
         self.runtime.behavior_judge = self.behavior_judge
         self.runtime.tool_transform = self.tool_transform
@@ -490,8 +504,10 @@ class Episode:
 
     async def grade(self) -> Outcome:
         """Grade the session with the root run's failure taxonomy (``platoon.harness.inline.failure_outcome``)."""
-        from platoon.harness.inline import failure_outcome, grade_session
+        from platoon.harness.inline import failure_outcome, grade_session, truncation_outcome
 
+        if getattr(self.root, "truncation_stopped", False):
+            return truncation_outcome()
         reason = None
         if self.root_result is not None:
             failed, reason = failure_outcome(
@@ -558,6 +574,7 @@ __all__ = [
     "available_programs",
     "builtin_programs",
     "get_program",
+    "is_default_program",
     "program",
     "program_of",
     "register_program",

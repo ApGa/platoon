@@ -65,9 +65,12 @@ def test_tool_calls_train_and_the_tools_and_their_results_do_not():
 
     assert '"name": "get_weather"' in text.split("<|im_start|>user")[0]  # the tools, in the system prompt
     assert "<tool_response>\nsunny\n</tool_response>" in text
-    assert trained(TOOL) == (
-        '\n<tool_call>\n{"name": "get_weather", "arguments": {"city": "Rome"}}\n</tool_call><|im_end|>Sunny.<|im_end|>'
-    )
+    # tinker-cookbook >= 0.5 renders tool-only assistant turns starting directly with <tool_call> (without a
+    # leading newline), whereas older 0.3/0.4 releases emitted a leading '\n'.
+    assert trained(TOOL) in {
+        '<tool_call>\n{"name": "get_weather", "arguments": {"city": "Rome"}}\n</tool_call><|im_end|>Sunny.<|im_end|>',
+        '\n<tool_call>\n{"name": "get_weather", "arguments": {"city": "Rome"}}\n</tool_call><|im_end|>Sunny.<|im_end|>',
+    }
 
 
 def test_max_length_shares_the_tokens_among_the_turns_as_llama_factory_s_cutoff_len():

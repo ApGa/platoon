@@ -7,8 +7,9 @@
 
 The template kwargs are the renderer's ``enable_thinking``, ``preserve_thinking`` and ``reasoning_effort``
 attributes (``None`` leaves a setting to the template) plus ``chat_template_kwargs``; ``train.renderer_kwargs``
-sets any of them.  A request may override ``enable_thinking`` and ``preserve_thinking``.  Stop tokens are
-``generation_config.json``'s ``eos_token_id``.
+sets any of them.  A request may override ``enable_thinking``, ``preserve_thinking`` and ``reasoning_effort`` (its
+``chat_template_kwargs``, :class:`platoon.gateway.core.RenderRequest`), so one policy can sample one rollout at one
+effort and the next at another.  Stop tokens are ``generation_config.json``'s ``eos_token_id``.
 
 ``parse_response`` reads the sampled text with a tool-call parser (:mod:`.tool_parsers`), set by the renderer's
 ``tool_call_parser`` attribute (``train.renderer_kwargs.tool_call_parser``, and the evaluation config's
@@ -27,8 +28,8 @@ renderer is text-only), and tool calls (OpenAI dicts, flat dicts or cookbook ``T
 dicts whose ``arguments`` is a mapping: a JSON string is parsed, and ``""`` or ``None`` become ``{}``.
 
 The gateway picks its code path from this class's signatures (``platoon.gateway.core.ModelGateway.render``), so
-``build_generation_prompt`` spells out ``tools``, ``enable_thinking`` and ``preserve_thinking`` rather than taking
-``**kwargs``.
+``build_generation_prompt`` spells out ``tools``, ``enable_thinking``, ``preserve_thinking`` and ``reasoning_effort``
+rather than taking ``**kwargs``.
 
 The names ``qwen3_6_preserve_thinking`` and ``qwen3_8_preserve_thinking`` (each with a ``_disable_thinking``
 variant) are this renderer with preset settings: they are the custom renderers it replaced, token for token
@@ -127,15 +128,22 @@ class ChatTemplateRenderer(Renderer):
         self._generation_prompts: dict[str, str] = {}  # template kwargs -> a generation prompt rendered with them
 
     # ------------------------------------------------------------------ render
-    def template_kwargs(self, *, enable_thinking: bool | None = None, preserve_thinking: bool | None = None) -> dict:
+    def template_kwargs(
+        self,
+        *,
+        enable_thinking: bool | None = None,
+        preserve_thinking: bool | None = None,
+        reasoning_effort: str | None = None,
+    ) -> dict:
         """The kwargs the template sees: the renderer's settings, then the request's overrides."""
         kwargs = dict(self.chat_template_kwargs)
         kwargs["enable_thinking"] = bool(self.enable_thinking if enable_thinking is None else enable_thinking)
         preserve = self.preserve_thinking if preserve_thinking is None else preserve_thinking
         if preserve is not None:
             kwargs["preserve_thinking"] = bool(preserve)
-        if self.reasoning_effort is not None:
-            kwargs["reasoning_effort"] = self.reasoning_effort
+        effort = self.reasoning_effort if reasoning_effort is None else reasoning_effort
+        if effort is not None:
+            kwargs["reasoning_effort"] = effort
         return kwargs
 
     def render_text(
@@ -145,6 +153,7 @@ class ChatTemplateRenderer(Renderer):
         tools: Iterable[Any] | None = None,
         enable_thinking: bool | None = None,
         preserve_thinking: bool | None = None,
+        reasoning_effort: str | None = None,
         add_generation_prompt: bool = True,
     ) -> str:
         """The prompt as text, ending in the assistant generation prompt (or the conversation as it is, without)."""
@@ -156,7 +165,11 @@ class ChatTemplateRenderer(Renderer):
                 tools=list(tools) if tools and not isinstance(tools, Mapping) else None,
                 add_generation_prompt=add_generation_prompt,
                 tokenize=False,
-                **self.template_kwargs(enable_thinking=enable_thinking, preserve_thinking=preserve_thinking),
+                **self.template_kwargs(
+                    enable_thinking=enable_thinking,
+                    preserve_thinking=preserve_thinking,
+                    reasoning_effort=reasoning_effort,
+                ),
             )
         except jinja2.TemplateError as e:  # the template's raise_exception: a bad request, like RendererError
             raise RendererError(str(e)) from e
@@ -170,11 +183,16 @@ class ChatTemplateRenderer(Renderer):
         tools: Iterable[Any] | None = None,
         enable_thinking: bool | None = None,
         preserve_thinking: bool | None = None,
+        reasoning_effort: str | None = None,
     ) -> tinker.ModelInput:
         if role != "assistant":
             raise RendererError(f"{type(self).__name__} only generates assistant turns, not {role!r}")
         text = self.render_text(
-            messages, tools=tools, enable_thinking=enable_thinking, preserve_thinking=preserve_thinking
+            messages,
+            tools=tools,
+            enable_thinking=enable_thinking,
+            preserve_thinking=preserve_thinking,
+            reasoning_effort=reasoning_effort,
         )
         tokens = self._encode(text)
         if prefill:

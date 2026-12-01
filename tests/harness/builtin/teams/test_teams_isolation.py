@@ -57,7 +57,9 @@ def test_a_rollout_runs_under_process_isolation(_sdk_home, tmp_path, monkeypatch
     assert isinstance(output, GroupOutput)
     noted = [json.loads(path.read_text()) for path in facts.iterdir()]
     states = [asyncio.run(_state(note["session"])) for note in noted]
-    assert output.observed_rollouts == 2 and len(output) == 4  # each root's two calls, a row each
+    # tinker-cookbook >= 0.5 prefix-merges each root's two tool-call turns into 1 datum (2 total); older releases
+    # split them into 2 datums per root (4 total).
+    assert output.observed_rollouts == 2 and len(output) in (2, 4)
     assert [member.valid for member in output.members] == [True, True]
     assert len({note["pid"] for note in noted} | {os.getpid()}) == 3  # two workers, neither the test's process
     assert states == [("closed", {"solver": "ended"})] * 2

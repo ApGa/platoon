@@ -467,6 +467,10 @@ async def _grade_child(
     goal: str,
 ) -> Outcome | None:
     runtime = spawner.runtime
+    if child.agent.truncation_stopped:
+        from platoon.harness.inline import truncation_outcome
+
+        return truncation_outcome()
     failed, overflow_reason = failure_outcome(
         result,
         context_overflows=child.agent.context_overflows,

@@ -27,9 +27,31 @@ release, require a range such as `platoon[tinker,ors]>=0.6,<0.7`.
   `enforcement: zero_and_mask | zero | mask | log` (with deferred error-completion masking) and forwarding `web_guard/*`
   telemetry from rollout workers ([Network policies and filtered egress](docs/how-to/sandboxes-and-harbor.md#network-policies-and-filtered-egress)).
 
+- **Harbor read-only named compose volumes, namespaced MCP `concurrent_tools`, and Apptainer + rootless Podman OCI
+  builds.** Harbor's compose planner (`COMPOSE_RULE = "harbor-c178c20-readonly-volumes-v1"`) now preserves `read_only`
+  flags on named compose volumes (enabling isolated solver/world/verifier stacks such as Toolathlon v2 where the solver
+  mounts shared state read-only). `service_kwargs.concurrent_tools` now accepts explicitly listed namespaced MCP tools
+  (`server__tool`, validated against the MCP name syntax) alongside generic tools. The `oci` SIF builder
+  (`platoon.envs.harbor.builders`) now supports Apptainer via rootless `podman build` + `podman save oci-archive:` +
+  `apptainer build` (automatically passing `--runtime runsc` with rootless flags including `overlay2=none` when gVisor
+  `runsc` is on `PATH`, enabling multi-stage builds and non-root `USER` steps without `/etc/subuid`).
+
+- **Tinker SDK `>=0.40.1` / `tinker-cookbook >=0.7.1`, `tml_v0` (Inkling) support, `credit: maxrl`,
+  `loss_fn: score_centering` + TIS, `stop_on_truncation`, and Harbor/ReAct options.** Upgraded Tinker SDK and
+  `tinker-cookbook` compatibility (clean handle-less R3 `routing_replay` without monkey-patching `SampleResponse`,
+  `bool`→`int64` `TensorData` encoding, and `ParseTermination` / `tml_v0` renderer support). Added built-in
+  `credit: maxrl` (`platoon.train.credit.maxrl`) for maximum-likelihood RL credit assignment on binary-reward
+  environments, native `loss_fn: score_centering` with optional truncated importance sampling (`score_centering_is: tis`,
+  `tis_clip`) and `score_centering/*` diagnostics, `rollout_config.stop_on_truncation` (default `True`: immediately
+  stops truncated rollouts cleanly with reward `0.0` instead of nudging the harness), `environments[].harness_timeout_s`
+  plus Harbor `service_kwargs.agent_timeout_s` and `service_kwargs.prompt_filter`, and `platoon-react` context
+  compaction and strict tool-call options.
+
 - **gVisor sandbox provider (`provider: gvisor`) and gVisor pod services on Singularity/enroot.** Added
   `platoon.sandbox.gvisor.GvisorProvider` adapting `hpc_sandbox.GvisorProvider` (rootless `runsc`, full root
   capabilities inside the Sentry without `--fakeroot` or subordinate ids, built-in `--overlay2`, and `network: none`).
+  `platoon prepare` and `platoon harbor images build` also select the SIF image builder (`oci` / `def`) for SIF-backed
+  `gvisor` entries while keeping `enroot` / `oci` image backends registry-pulled.
   Setting `gvisor: true` (or a mapping of gVisor options) in `singularity` or `enroot` `provider_options` also enables
   the `privileged` capability and routes `privileged: true` / `cap_add` stack sidecars to `runtime="gvisor"` inside the
   pod.
@@ -150,6 +172,30 @@ release, require a range such as `platoon[tinker,ors]>=0.6,<0.7`.
   The training how-to, in
   [Train several policies in lockstep](docs/how-to/train-and-eval.md#train-several-policies-in-lockstep-experimental),
   and the two-agent lockstep example ask for it before two adapters train on one service.
+
+- **A TOML harness spec runs under an episode program of your own, as its episode's root.** An entry whose harness
+  is a TOML spec (a CLI agent such as `openhands` or `mini-swe-agent`) ran it directly, and a config that named any
+  other program than `single` for it did not load. Under a program of the entry's own, the spec is now the root of the
+  program's episode (`platoon.harness.spec_episode`): `ep.run(options=...)` launches the entry's spec once, with the
+  options the program chooses in place of the entry's `harness_options`, which the spec checks (options it does not
+  take end the rollout as a `harness_config` error); `ep.grade()` grades it with the spec's own failure rules, as
+  `single` does; and `ep.options`, `ep.judge_endpoint()`, finalizers, `ep.snapshot()` and `ep.draw` work as for a
+  function harness. `run()` may name only the entry's spec, whose toolchain and sandbox needs are prepared before the
+  session opens, and takes no `goal`. A program can so run each rollout of a group at its own settings, such as a
+  reasoning effort ([Programs over a TOML spec](docs/tutorials/programs.md#programs-over-a-toml-spec)). Under
+  `single` a spec runs as before, and `gym` and `platoon-harness`, which run function harnesses only, still refuse a
+  spec when the config loads. A spec on a task table loads under a program of your own, which may set its outcome.
+  This builds the roots of RFC 0022's M17 for an entry's own spec.
+- **A request's reasoning effort reaches the chat template: `chat_template_kwargs.reasoning_effort`.** The gateway
+  forwarded only `enable_thinking` and `preserve_thinking` from a request's `chat_template_kwargs`, so one policy
+  sampled every call at its renderer's `reasoning_effort`. It now forwards `reasoning_effort` too, as a string, to a
+  renderer whose `build_generation_prompt` takes it: platoon's chat-template renderer, and its aliases, render that
+  call with it in place of their own setting; a renderer that takes none ignores it, and the gateway logs that. A
+  top-level `reasoning_effort`, which clients send unasked, still means only `"none"` (thinking off).
+- **`openhands` takes a reasoning effort: its option `reasoning_effort`.** Other than `default`, it is sent with each
+  of the agent's model calls, its condensations' included, as `chat_template_kwargs.reasoning_effort` (the SDK's own
+  `reasoning_effort` is sent only for models the SDK knows). The spec is `openhands@1.54.0.post2`; its launch gains
+  `--reasoning-effort`, and its defaults run as before.
 
 ### Changes
 

@@ -219,10 +219,23 @@ def sample_response(
 
     import tinker
 
-    sequence: dict[str, Any] = {"stop_reason": stop_reason, "tokens": list(tokens), "logprobs": [logprob] * len(tokens)}
+    token_list = list(tokens)
+    logprob_list = [logprob] * len(token_list)
+    if hasattr(tinker.types.SampleResponse, "model_validate"):
+        sequence: dict[str, Any] = {"stop_reason": stop_reason, "tokens": token_list, "logprobs": logprob_list}
+        if routing_id is not None:
+            sequence["routing_id"] = routing_id
+        return tinker.types.SampleResponse.model_validate({"sequences": [sequence], "type": "sample"})
+
+    seq_obj = tinker.types.SampledSequence(
+        stop_reason=stop_reason,
+        sequence_id="test-seq-0",
+        _tokens_list=token_list,
+        _logprobs_list=logprob_list,
+    )
     if routing_id is not None:
-        sequence["routing_id"] = routing_id
-    return tinker.types.SampleResponse.model_validate({"sequences": [sequence], "type": "sample"})
+        object.__setattr__(seq_obj, "routing_id", routing_id)
+    return tinker.types.SampleResponse(sequences=[seq_obj])
 
 
 _USER_MESSAGE = re.compile(r"<\|im_start\|>user\n(.*?)<\|im_end\|>", re.S)

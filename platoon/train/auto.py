@@ -876,6 +876,7 @@ def environment_route(
         program=environment.program,
         program_options=program_options(environment, phase),
         harness_options=harness_options(environment, phase),
+        harness_timeout_s=environment.harness_timeout_s,
         agents=environment.agents,
         web_guard=dict(environment.web_guard) if environment.web_guard is not None else None,
     )
@@ -967,6 +968,10 @@ def harness_toolchains(environments: Sequence[EnvironmentConfig]) -> list[str]:
 
 # Services whose sessions have no task sandbox, so a harness spec acts on their envs only through MCP tools.
 _SANDBOXLESS_SERVICES = ("table", "python://", "ors+http://", "ors+https://")
+# platoon's programs that run function harnesses only (``gym`` scores a ``pt.gym.loop`` harness, and
+# ``platoon-harness`` hands its harness a bridge object), which an entry whose harness is a TOML spec cannot run.  Any
+# other program, the environment's own included, runs a spec as its episode's root.
+FUNCTION_HARNESS_PROGRAMS = ("gym", "platoon-harness")
 
 
 def harness_setting_problems(
@@ -978,12 +983,16 @@ def harness_setting_problems(
     ``harnesses`` are the entry's resolved harnesses (``EnvironmentConfig.harness_refs``).  A harness spec that
     cannot disable its built-in tools cannot run with ``builtins: disable``.  The rest applies when the entry's
     training or evaluation rollouts run through ``harness_rollout`` (``harness_rollout``; a rollout of the entry's
-    own runs its harness as it likes).  A TOML harness spec runs as one agent with no episode program, so with one:
+    own runs its harness as it likes).  A TOML harness spec runs as one agent: directly under the default program,
+    ``single``, and under any other as the root of the program's episode (:mod:`platoon.harness.spec_episode`), so with
+    one:
 
-    * on ``service: table`` (tasks with no tools and no grader) every rollout is ``invalid`` (``self_grade``);
-    * a ``program`` other than ``single``, and ``agents`` settings, never apply (``agents.max_depth: 0``, which says
-      that no agent spawns, is consistent with a spec, and its other ``agents`` settings are moot), but for
-      ``agents.root_role``, the role its root agent takes as any root does;
+    * on ``service: table`` (tasks with no tools and no grader) every rollout of ``single`` is ``invalid``
+      (``self_grade``): only a program of the entry's own can set a table's outcome;
+    * a program that runs function harnesses only (:data:`FUNCTION_HARNESS_PROGRAMS`: ``gym``, ``platoon-harness``)
+      never runs, and ``agents`` settings never apply (``agents.max_depth: 0``, which says that no agent spawns, is
+      consistent with a spec, and its other ``agents`` settings are moot), but for ``agents.root_role``, the role its
+      root agent takes as any root does;
     * without ``[mcp]`` it reaches the env's tools only from inside a task sandbox, so on a service without one
       (``table``, ``python://``, ``ors+http(s)://``), or placed ``local``, it cannot act on the environment: every
       rollout scores 0 (``no_submit``), or on Harbor the task's tests grade a sandbox it never acted in.
@@ -1004,9 +1013,11 @@ def harness_setting_problems(
     ]
     if not harness_rollout:
         return problems
+    from platoon.programs import is_default_program
+
     service = environment.service or ""
     for spec in specs:
-        if service == "table":
+        if service == "table" and is_default_program(environment.program):
             problems.append(
                 f"{where}: harness {spec.ref} is a TOML harness spec, which runs no episode program, and a task table "
                 "has no grader, so every rollout would be invalid (self_grade) and none would train; play a table "
@@ -1026,10 +1037,11 @@ def harness_setting_problems(
             )
     if specs:
         names = ", ".join(spec.ref for spec in specs)
-        if environment.program != "single":
+        if environment.program.partition("@")[0] in FUNCTION_HARNESS_PROGRAMS:
             problems.append(
-                f"{where}: program {environment.program!r} never runs: harness {names} is a TOML harness spec, which "
-                "runs as one agent with no episode program; use a function harness, or the default program (single)"
+                f"{where}: program {environment.program!r} never runs: harness {names} is a TOML harness spec, and "
+                "that program runs function harnesses only; use a function harness, the default program (single), "
+                "or a program of your own, which runs the spec as its root"
             )
         # A spec's root takes its role as any root does (agents.root_role); agents.max_depth: 0 says that no agent
         # spawns, as here.
