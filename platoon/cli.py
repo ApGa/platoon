@@ -13,6 +13,7 @@
     platoon extensions list | show NAME | check        the installed extensions' components, and their problems
     platoon harbor fetch|verify|images ...             Harbor datasets: fetch and lock, verify, plan and build images
     platoon sandbox reap RUN_DIR                       reap the sandboxes of a run that no longer runs
+    platoon worker-daemon [--host H] [--port P]        run a per-node rollout worker daemon for multi-node runs
     platoon viz ...                                    the trajectory viewer (``platoon.visualization.cli``)
 
 Overrides use dots for nesting and indices for lists (``environments.0.harness=platoon-codeact``), ``key+=value``
@@ -2050,6 +2051,28 @@ def tasks_export(run_dir: Path, /, *, format: Literal["csv", "jsonl"] = "csv") -
     writer.writeheader()
     writer.writerows(rows)
     return 0
+
+
+# --- worker-daemon ---------------------------------------------------------------------------------------------
+
+
+@app.command(name="worker-daemon")
+def worker_daemon(
+    *,
+    host: str = "0.0.0.0",
+    port: int = 19100,
+    slots: int | None = None,
+    token: str | None = None,
+) -> None:
+    """Run a per-node rollout worker daemon for multi-node training (``PLATOON_WORKER_NODES``)."""
+
+    _configure_logging()
+    from platoon.train.workers.daemon import serve_worker_daemon
+
+    try:
+        asyncio.run(serve_worker_daemon(host=host, port=port, slots=slots, token=token))
+    except KeyboardInterrupt:
+        pass
 
 
 # --- viz -------------------------------------------------------------------------------------------------------

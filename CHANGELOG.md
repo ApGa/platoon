@@ -8,6 +8,15 @@ release, require a range such as `platoon[tinker,ors]>=0.6,<0.7`.
 
 ### New features
 
+- **Multi-node rollout workers (`platoon worker-daemon` and `workflow_config.worker_nodes`).** Added a cluster-agnostic
+  TCP worker daemon (`platoon.train.workers.daemon`) and remote worker pool (`platoon.train.workers.remote`) so
+  `rollout_isolation: process` can fan rollout subprocesses and task sandboxes across multiple nodes on any cluster
+  (Slurm, PBS, or bare metal) with a shared filesystem. Configure endpoints via
+  `train.workflow_config.worker_nodes` / `eval.workflow_config.worker_nodes` or `PLATOON_WORKER_NODES`
+  (comma-separated `local[?slots=N]` and `[tcp://]host:port[?slots=N]` entries; optional shared-secret auth via
+  `PLATOON_WORKER_TOKEN` / `--token`), with least-loaded slot scheduling, per-node forkserver preloading, thread-safe
+  atomic sampling-binding publication, and automatic crash/disconnect failover.
+
 - **Harbor read-only named compose volumes, namespaced MCP `concurrent_tools`, and Apptainer + rootless Podman OCI
   builds.** Harbor's compose planner (`COMPOSE_RULE = "harbor-c178c20-readonly-volumes-v1"`) now preserves `read_only`
   flags on named compose volumes (enabling isolated solver/world/verifier stacks such as Toolathlon v2 where the solver

@@ -54,6 +54,7 @@ class WorkerOutcome:
     worker_pid: int | None
     log_path: str | None = None
     request_id: str = ""
+    worker_host: str | None = None
 
 
 def classify(

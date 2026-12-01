@@ -84,8 +84,9 @@ import sys
 import threading
 import time
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
-from typing import BinaryIO, Callable
+from typing import Any, BinaryIO, Callable
 
 from platoon.envs.ors.cleanup import delete_orphaned_sessions, read_mirror
 from platoon.sandbox.cleanup import read_mirror as read_sandbox_mirror
@@ -114,6 +115,14 @@ from platoon.train.workers.registry import (
     record_worker,
     registry_dir,
     sweep_orphaned_workers,
+)
+from platoon.train.workers.remote import (
+    RemoteLaunchError,
+    RemoteWorkerPool,
+    forwarded_trainer_env,
+    parse_worker_nodes,
+    resolve_worker_nodes,
+    signal_remote_nodes_sync,
 )
 from platoon.utils.forkserver import ForkedWorker, ForkServer, ForkServerError
 
@@ -172,6 +181,7 @@ WORKER_ENV_REMOVED = ("TINKER_SUBPROCESS_SAMPLING",)
 # This process's live workers, pid -> (pidfd, pgid), for signal_live_workers.  An RLock: a signal handler on the
 # thread that holds it may call signal_live_workers.
 _live_workers: dict[int, tuple[int | None, int | None]] = {}
+_live_remote_pools: set[RemoteWorkerPool] = set()
 _live_workers_lock = threading.RLock()
 
 
@@ -186,9 +196,13 @@ def signal_live_workers(sig: int = signal.SIGTERM) -> int:
 
     with _live_workers_lock:
         workers = list(_live_workers.items())
+        pools = list(_live_remote_pools)
         for pid, (pidfd, pgid) in workers:
             RolloutWorkerSupervisor._signal_group(pgid, sig)
             RolloutWorkerSupervisor._signal_process(pidfd, pid, sig)
+    for pool in pools:
+        with contextlib.suppress(Exception):
+            signal_remote_nodes_sync(pool.remote_specs, sig, token=pool.token)
     return len(workers)
 
 
@@ -235,6 +249,7 @@ class RolloutWorkerSupervisor:
         orphaned_sandbox_timeout_seconds: float = 120.0,
         start_method: str = "exec",
         preload: WorkerPreload | None = None,
+        worker_nodes: Sequence[str] | None = None,
     ) -> None:
         if start_method not in START_METHODS:
             raise ValueError(f"start_method must be one of {START_METHODS}, not {start_method!r}")
@@ -273,6 +288,23 @@ class RolloutWorkerSupervisor:
         self.registry_dir = registry_dir(self.scratch_dir)
         self._orphans_swept: asyncio.Lock | None = None
         self._orphans_sweep_done = False
+        # Multi-node pool: explicit ``()`` forces local-only (used by remote daemons); ``None`` checks
+        # ``PLATOON_WORKER_NODES``; a non-empty sequence uses those explicit endpoints.
+        if worker_nodes is None:
+            specs = resolve_worker_nodes()
+        else:
+            specs = parse_worker_nodes(worker_nodes)
+        if specs and any(not spec.is_local for spec in specs):
+            self._remote_pool: RemoteWorkerPool | None = RemoteWorkerPool(specs)
+            with _live_workers_lock:
+                _live_remote_pools.add(self._remote_pool)
+            logger.info(
+                "rollout worker pool configured across %d node(s): %s",
+                len(specs),
+                ", ".join(spec.label for spec in specs),
+            )
+        else:
+            self._remote_pool = None
         self._sweep_stale_files()
 
     # -- setup -----------------------------------------------------------
@@ -299,6 +331,8 @@ class RolloutWorkerSupervisor:
 
         path = self.binding_path if policy is None else binding_path(self.scratch_dir, policy)
         publish_binding(sampling_client, version, path)
+        if self._remote_pool is not None:
+            self._remote_pool.record_binding(sampling_client, version, policy=policy)
 
     # -- a dead trainer's workers ------------------------------------------
     async def sweep_orphaned_workers(self) -> list[int]:
@@ -437,10 +471,53 @@ class RolloutWorkerSupervisor:
     # Which fork server forks a worker; starting, replacing, warming, closing it (platoon.train.workers.fork_servers).
     _fork_server_for = fork_servers._fork_server_for
     _launch_fork_server = fork_servers._launch_fork_server
-    warm = fork_servers.warm
     _use = fork_servers._use
     _warn_exec = fork_servers._warn_exec
-    close = fork_servers.close
+
+    def _remote_supervisor_cfg(self) -> dict[str, Any]:
+        return {
+            "module": self.module,
+            "start_method": self.start_method,
+            "termination_grace_seconds": self.termination_grace_seconds,
+            "parent_grace_seconds": self.parent_grace_seconds,
+            "mem_available_floor_bytes": self.mem_available_floor_bytes,
+            "ready_poll_seconds": self.ready_poll_seconds,
+            "orphaned_session_timeout_seconds": self.orphaned_session_timeout_seconds,
+            "orphaned_sandbox_timeout_seconds": self.orphaned_sandbox_timeout_seconds,
+        }
+
+    def _remote_env_delta(self) -> dict[str, str]:
+        env = forwarded_trainer_env()
+        env.update(self.env_overrides)
+        return env
+
+    async def warm(self, request: RolloutWorkerRequest) -> None:
+        """Warm the local fork server (when local executes workers) and all remote worker daemons."""
+
+        if self._remote_pool is None:
+            await fork_servers.warm(self, request)
+            return
+        tasks = [
+            self._remote_pool.warm(
+                request,
+                supervisor_cfg=self._remote_supervisor_cfg(),
+                preload=self.preload,
+                env_delta=self._remote_env_delta(),
+                cwd=os.getcwd(),
+            )
+        ]
+        if self._remote_pool.has_local:
+            tasks.append(fork_servers.warm(self, request))
+        await asyncio.gather(*tasks)
+
+    def close(self) -> None:
+        """Close the local fork server and notify any remote worker daemons."""
+
+        if self._remote_pool is not None:
+            with _live_workers_lock:
+                _live_remote_pools.discard(self._remote_pool)
+            self._remote_pool.close()
+        fork_servers.close(self)
 
     # -- the run ----------------------------------------------------------
     def _child_env(self, request: RolloutWorkerRequest | None = None) -> dict[str, str]:
@@ -507,7 +584,8 @@ class RolloutWorkerSupervisor:
         it to (``signal_first_call``).
         """
 
-        await self.sweep_orphaned_workers()
+        if self._remote_pool is None or self._remote_pool.has_local:
+            await self.sweep_orphaned_workers()
         attempt_request = request
         retried = False
         last_error: BaseException | None = None
@@ -516,6 +594,26 @@ class RolloutWorkerSupervisor:
                 retried = True
                 attempt_request = self._fresh_request(attempt_request)
             try:
+                if self._remote_pool is not None:
+                    return await self._remote_pool.run(
+                        attempt_request,
+                        supervisor_cfg=self._remote_supervisor_cfg(),
+                        preload=self.preload,
+                        env_delta=self._remote_env_delta(),
+                        cwd=os.getcwd(),
+                        log_dir=log_dir or self.log_dir,
+                        local_runner=lambda req=attempt_request, r=retried: self._run_once(
+                            req,
+                            retried=r,
+                            log_dir=log_dir,
+                            on_ready=on_ready,
+                            on_launch=on_launch,
+                            on_reap=on_reap,
+                            on_first_call=on_first_call,
+                        ),
+                        on_ready=on_ready,
+                        on_first_call=on_first_call,
+                    )
                 return await self._run_once(
                     attempt_request,
                     retried=retried,
@@ -528,7 +626,7 @@ class RolloutWorkerSupervisor:
             except asyncio.CancelledError:
                 _remove_worker_files(attempt_request)  # its worker is reaped: a cancelled rollout leaves no file either
                 raise
-            except _LaunchFailed as exc:
+            except (_LaunchFailed, RemoteLaunchError) as exc:
                 last_error = exc.__cause__ or exc
                 logger.warning(
                     "rollout worker launch failed for %s (attempt %s/%s): %s",
