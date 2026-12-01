@@ -73,9 +73,7 @@ class MaxRL:
     async def assign(self, group: "CreditGroup") -> None:
         members = group.members
         leave_one_out = (
-            group.settings.leave_one_out_baseline
-            if self.options.leave_one_out is None
-            else self.options.leave_one_out
+            group.settings.leave_one_out_baseline if self.options.leave_one_out is None else self.options.leave_one_out
         )
         baselines = group_baselines(
             [member.task_reward for member in members],

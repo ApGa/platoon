@@ -95,9 +95,7 @@ def test_inline_rollout_stops_on_truncation_with_zero_reward_and_skips_grading()
     task = route.attach(Task(id="t1", goal="Solve it."))
     sys.modules.setdefault("test_stop_on_truncation", sys.modules[__name__])
 
-    collection = asyncio.run(
-        run_harness_rollout(task, RolloutConfig(verbose=False), gateway=EmbeddedGateway(gateway))
-    )
+    collection = asyncio.run(run_harness_rollout(task, RolloutConfig(verbose=False), gateway=EmbeddedGateway(gateway)))
     session = _CountingService.last_session
     assert session is not None
     # Grader must NOT run when stopped on truncation; turn 2's tool call must NOT execute either.

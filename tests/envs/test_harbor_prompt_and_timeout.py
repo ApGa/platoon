@@ -160,4 +160,3 @@ async def test_harness_runner_harness_timeout_s_overrides_spec_timeout(tmp_path:
     )
     assert not ok.timed_out
     assert ok.exit_code == 0
-
