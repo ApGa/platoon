@@ -1264,7 +1264,9 @@ async def test_a_sidecar_that_builds_its_image_runs_once_prepare_recorded_it(
 
 
 def test_prepare_builds_sif_images_for_gvisor_and_skips_enroot_backend(
-    fake_hub: FakeHub, site, tmp_path: Path  # noqa: F811
+    fake_hub: FakeHub,  # noqa: F811
+    site,
+    tmp_path: Path,
 ):
     """SIF-backed gvisor builds local SIF images into images/gvisor.json; enroot-backed gvisor stays registry-pulled."""
 
@@ -1288,4 +1290,3 @@ def test_prepare_builds_sif_images_for_gvisor_and_skips_enroot_backend(
     images_step = next(step for step in steps_enroot if step.step == "images")
     assert code_enroot == 1 and images_step.status == "failed"
     assert "pulls its images from a registry" in images_step.detail
-

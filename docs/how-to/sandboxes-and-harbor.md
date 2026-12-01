@@ -70,7 +70,9 @@ commands in a sandbox need a proxy, set its variables in the Harbor service's `e
 
 For workloads that need root capabilities inside a container (nested Docker, `iptables`, `strace`, `mount`, or user
 switching without `--fakeroot` / subordinate ids), Platoon also provides `provider: gvisor` (wrapping
-`hpc_sandbox.GvisorProvider`, requiring `runsc` on `PATH`). Standalone `gvisor` runs single sandboxes; for
+`hpc_sandbox.GvisorProvider`, requiring `runsc` on `PATH`). When `provider_options.images` is unset or `"sif"`,
+`platoon prepare` and `platoon harbor images build` build local SIF images into the Harbor cache automatically (while
+`enroot` / `oci` image backends stay registry-pulled). Standalone `gvisor` runs single sandboxes; for
 multi-container stacks with `privileged: true` or `cap_add` sidecars on HPC clusters, set `gvisor: true` (or a mapping
 of `GvisorProvider` options such as `{platform: systrap, net_raw: true}`) inside `singularity` or `enroot`
 `provider_options` to run privileged services in gVisor inside the pod.
