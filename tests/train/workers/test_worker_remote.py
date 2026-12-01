@@ -541,3 +541,29 @@ def test_cli_worker_daemon_help():
     )
     assert proc.returncode == 0, proc.stderr
     assert "--port" in proc.stdout and "--slots" in proc.stdout
+
+
+def test_concurrent_publish_binding_thread_safe(tmp_path: Path):
+    import concurrent.futures
+
+    from platoon.train.workers.binding import publish_binding, read_binding
+
+    target = str(tmp_path / "model_binding.pkl")
+    daemon = WorkerDaemon(host="127.0.0.1", port=0, scratch_dir=str(tmp_path / "daemon-ipc"))
+    blob = pickle.dumps({"client": "concurrent"}, protocol=5)
+
+    def _pub_direct(i: int) -> None:
+        publish_binding({"client": i}, i, target)
+
+    def _pub_daemon(_i: int) -> None:
+        daemon._publish_binding_local(None, 7, blob)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
+        list(pool.map(_pub_direct, range(64)))
+        list(pool.map(_pub_daemon, range(32)))
+
+    client, version = read_binding(target)
+    assert isinstance(client, dict) and 0 <= version < 64
+    d_client, d_version = read_binding(str(tmp_path / "daemon-ipc" / "model_binding.pkl"))
+    assert d_client == {"client": "concurrent"} and d_version == 7
+
