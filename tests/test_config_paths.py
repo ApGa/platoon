@@ -509,6 +509,7 @@ def test_services_declare_their_path_options():
         "lock",
         "tasks",
         "overlays",
+        "network_policy.blocked_hosts_files",
         "mounts[].source",
         "node_services.*.binds[].source",
     }

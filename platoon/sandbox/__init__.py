@@ -27,6 +27,8 @@ from platoon.sandbox.base import (
     SupportsReap,
     cwd_error,
 )
+from platoon.sandbox.egress import EgressEvent, EgressProxy, EnvOverlaySandbox, proxy_env
+from platoon.sandbox.network import NetworkMode, NetworkPolicy, NetworkPolicyOverride
 from platoon.sandbox.stacks import (
     EXTERNALS,
     STACKS,
@@ -241,9 +243,15 @@ __all__ = [
     "Dependency",
     "DownloadReport",
     "DroppedLink",
+    "EgressEvent",
+    "EgressProxy",
+    "EnvOverlaySandbox",
     "ExecResult",
     "Healthcheck",
     "Mount",
+    "NetworkMode",
+    "NetworkPolicy",
+    "NetworkPolicyOverride",
     "Sandbox",
     "SandboxProvider",
     "SandboxSnapshot",
@@ -265,6 +273,7 @@ __all__ = [
     "privilege_refusal",
     "provider_class",
     "provider_unavailable",
+    "proxy_env",
     "root_refusal",
     "rootfs_layout_refusal",
     "stack_refusal",

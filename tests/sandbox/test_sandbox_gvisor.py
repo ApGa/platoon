@@ -115,6 +115,16 @@ def test_published_gvisor_provider_builds_with_expected_capabilities(tmp_path: P
     assert provider.inner.net_raw is True
     assert provider.inner.guest_cgroups == "v2"
     assert provider.inner.overlay_size_mb == 512
+    assert provider.inner.host_uds == "open"
+
+    disabled_uds = get_provider(
+        "gvisor",
+        scratch_root=str(tmp_path),
+        image_cache=str(tmp_path / "cache"),
+        host_uds=None,
+    )
+    assert isinstance(disabled_uds, GvisorProvider)
+    assert disabled_uds.inner.host_uds is None
 
 
 def test_singularity_and_enroot_privilege_refusal_with_gvisor_option(tmp_path: Path, monkeypatch):

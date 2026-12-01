@@ -242,6 +242,22 @@ def resolve_input_paths(data: Any, base: str | os.PathLike[str], *, source: Path
 
             for holder, option, at in credit_path_items(entry.get("credit"), credit_options, f"{where}.credit_options"):
                 holder[option] = resolver.path(holder[option], at, PathOption())
+        web_guard = entry.get("web_guard")
+        if isinstance(web_guard, dict):
+            from platoon.guards.web_guard import WEB_GUARD_PATH_LIST_KEYS
+
+            for wg_key in WEB_GUARD_PATH_LIST_KEYS:
+                wg_val = web_guard.get(wg_key)
+                if wg_val is None:
+                    continue
+                wg_at = f"{where}.web_guard.{wg_key}"
+                if isinstance(wg_val, list):
+                    web_guard[wg_key] = [
+                        resolver.path(item, f"{wg_at}.{item_index}", PathOption())
+                        for item_index, item in enumerate(wg_val)
+                    ]
+                else:
+                    web_guard[wg_key] = resolver.path(wg_val, wg_at, PathOption())
         options = entry.get("service_kwargs")
         service = _entry_service(entry)
         if not isinstance(options, dict) or service is None:
@@ -265,7 +281,14 @@ def resolve_input_paths(data: Any, base: str | os.PathLike[str], *, source: Path
                         item[key] = resolver.path(item[key], f"{at}.{item_index}.{key}", rule)
             elif key:  # a key of a mapping
                 if isinstance(value, dict) and key in value:
-                    value[key] = resolver.path(value[key], f"{at}.{key}", rule)
+                    nested = value[key]
+                    if isinstance(nested, list):
+                        value[key] = [
+                            resolver.path(item, f"{at}.{key}.{item_index}", rule)
+                            for item_index, item in enumerate(nested)
+                        ]
+                    else:
+                        value[key] = resolver.path(nested, f"{at}.{key}", rule)
             elif isinstance(value, list):
                 options[name] = [
                     resolver.path(item, f"{at}.{item_index}", rule) for item_index, item in enumerate(value)

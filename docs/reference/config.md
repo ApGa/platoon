@@ -192,6 +192,7 @@ entry's `package` registers.
 | `harness_timeout_s` | float \| None | `null` | Optional override for a TOML harness spec's `timeout_s` ceiling (seconds): lets an entry raise or lower the harness cap (e.g. 7200 s for long-horizon science tasks on built-in `openhands@1.54.0.post1`) without forking the spec file. `None` keeps the spec's own `timeout_s`. |
 | `eval_overrides` | [EvalOverrides](#evaloverrides) | `EvalOverrides()` | What evaluation rollouts change (every split but `train`): `{harness_options: {...}, program_options: {...}}`, merged over the entry's own, key by key, and `workflow_config`, laid over the evaluation's settings. |
 | `agents` | [AgentTreeConfig](#agenttreeconfig) | `AgentTreeConfig()` | How the function harness's subagents run. |
+| `web_guard` | dict[str, Any] \| None | `null` | Declarative trajectory safety guard (`platoon.guards.web_guard.WebGuardConfig`): checks runtime egress proxy denials and agent tool calls for blocked hosts, reward tampering, code/repo fetching, or custom patterns. |
 
 <a id="checkpointconfig"></a>
 

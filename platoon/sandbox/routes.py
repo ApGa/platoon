@@ -42,6 +42,8 @@ if TYPE_CHECKING:
 
 #: The upstream through which a harness in a sandbox reaches the model gateway.
 GATEWAY = "gateway"
+#: The upstream through which a network-isolated sandbox reaches the host-side egress proxy.
+EGRESS = "egress"
 #: Where a Unix-socket upstream's directory is bound in the sandbox: ``<ROUTE_ROOT>/<name>``.
 ROUTE_ROOT = "/run/platoon"
 #: Where the forwarder keeps its script, process id, port and log in the sandbox.
@@ -289,6 +291,7 @@ class SandboxRoutes:
 
 
 __all__ = [
+    "EGRESS",
     "FIRST_PORT",
     "GATEWAY",
     "INFRA_ENV",
