@@ -76,7 +76,7 @@ from platoon.sandbox.stacks import dependency_cycle
 COMPOSE_FILE = "docker-compose.yaml"
 # Names compose itself reads, which Harbor does not: plain files of a Harbor task (a fetch warns of them).
 UNREAD_COMPOSE_FILES = ("docker-compose.yml", "compose.yaml", "compose.yml")
-COMPOSE_RULE = "harbor-c178c20"
+COMPOSE_RULE = "harbor-c178c20-readonly-volumes-v1"
 MAIN = "main"
 ENVIRONMENT_DIR = "environment"
 StackKind = Literal["single", "trivial", "main_only", "sidecars"]
@@ -1511,7 +1511,12 @@ class _Planner:
         if kind == "volume":
             if source and source not in volumes:
                 raise ComposeError(where, f"names the volume {source!r}, which the file does not declare")
-            return {"type": "volume", "target": target, **({"name": source} if source else {})}
+            return {
+                "type": "volume",
+                "target": target,
+                "read_only": read_only,
+                **({"name": source} if source else {}),
+            }
         if kind == "tmpfs":
             return {"type": "tmpfs", "target": target}
         return self._bind(service, source or "", target, read_only, short=short)
