@@ -1,9 +1,10 @@
 """The objective RL steps train under (:class:`PolicyGradient`): one of the Tinker service's policy-gradient losses
-(``cispo``, ``ppo``, ``importance_sampling``) with its keyword arguments, the loss inputs that only the trainer reads,
-and the training metrics of each microbatch (:func:`compute_training_metrics`: KL, entropy, importance weights and
-clipping).
+(``cispo``, ``ppo``, ``importance_sampling``, ``score_centering``) with its keyword arguments, the loss inputs that
+only the trainer reads, and the training metrics of each microbatch (:func:`compute_training_metrics`: KL, entropy,
+importance weights and clipping).
 """
 
+import math
 from typing import Any
 
 import tinker
@@ -11,6 +12,20 @@ import torch
 from tinker_cookbook.rl.metrics import compute_kl_sample_train
 
 from platoon.train.objectives.api import LOSS_NORMALIZATION_TOKENS_KEY
+
+
+def _score_centering_clip_bounds(loss_fn_config: dict[str, Any]) -> tuple[float | None, float | None]:
+    """Return ``(clip_low, clip_high)`` for ``score_centering`` TIS/MIS weighting, or ``(None, None)``."""
+
+    mode = str(loss_fn_config.get("score_centering_is", loss_fn_config.get("is_mode", "none"))).strip().lower()
+    if mode == "tis":
+        tis_clip = float(loss_fn_config.get("tis_clip", loss_fn_config.get("score_centering_tis_clip", 2.0)))
+        return None, tis_clip
+    if mode == "mis":
+        mis_low = float(loss_fn_config.get("mis_low", loss_fn_config.get("score_centering_mis_low", 0.5)))
+        mis_high = float(loss_fn_config.get("mis_high", loss_fn_config.get("score_centering_mis_high", 5.0)))
+        return mis_low, mis_high
+    return None, None
 
 
 def compute_training_metrics(
@@ -25,12 +40,13 @@ def compute_training_metrics(
     - KL divergence between sampling and training policies
     - Entropy (approximated from sampling logprobs)
     - Importance weight statistics
-    - Clipping statistics (for cispo/ppo loss functions)
+    - Clipping statistics (for cispo/ppo and score_centering TIS/MIS loss functions)
+    - Server-reported score centering diagnostics (``sc_*``) when present on ``forward_backward_result.metrics``
 
     Args:
         datums: Original datums with mask and sampling logprobs in loss_fn_inputs
         forward_backward_result: Result from forward_backward containing training logprobs
-        loss_fn: Loss function type ('cispo', 'ppo', 'importance_sampling', etc.)
+        loss_fn: Loss function type ('cispo', 'ppo', 'importance_sampling', 'score_centering', etc.)
         loss_fn_config: Loss function config with clip thresholds
 
     Returns:
@@ -50,6 +66,11 @@ def compute_training_metrics(
     all_clipped_low: list[torch.Tensor] = []
     all_clipped_high: list[torch.Tensor] = []
 
+    sc_clip_low, sc_clip_high = (
+        _score_centering_clip_bounds(loss_fn_config) if loss_fn == "score_centering" else (None, None)
+    )
+    track_clipping = loss_fn in ("cispo", "ppo") or sc_clip_low is not None or sc_clip_high is not None
+
     for datum, training_logprobs in zip(datums, training_logprobs_list):
         sampling_logprobs = datum.loss_fn_inputs["logprobs"].to_torch()
         action_mask = datum.loss_fn_inputs["mask"].to_torch() > 0
@@ -64,13 +85,22 @@ def compute_training_metrics(
             importance_weights = torch.exp(log_ratio)
             all_importance_weights.append(importance_weights)
 
-            # Compute clipping stats for cispo/ppo (both use clip_low_threshold/clip_high_threshold)
             if loss_fn in ("cispo", "ppo"):
                 clip_low = loss_fn_config.get("clip_low_threshold", 0.0)
                 clip_high = loss_fn_config.get("clip_high_threshold", 5.0)
-
-                clipped_low = importance_weights < clip_low
-                clipped_high = importance_weights > clip_high
+                all_clipped_low.append(importance_weights < clip_low)
+                all_clipped_high.append(importance_weights > clip_high)
+            elif track_clipping:
+                clipped_low = (
+                    importance_weights < sc_clip_low
+                    if sc_clip_low is not None
+                    else torch.zeros_like(importance_weights, dtype=torch.bool)
+                )
+                clipped_high = (
+                    importance_weights > sc_clip_high
+                    if sc_clip_high is not None
+                    else torch.zeros_like(importance_weights, dtype=torch.bool)
+                )
                 all_clipped_low.append(clipped_low)
                 all_clipped_high.append(clipped_high)
 
@@ -83,14 +113,21 @@ def compute_training_metrics(
         metrics["optim/importance_weight_min"] = flat_weights.min().item()
         metrics["optim/importance_weight_max"] = flat_weights.max().item()
 
-        # Clipping stats for cispo/ppo
-        if loss_fn in ("cispo", "ppo") and all_clipped_low:
+        if track_clipping and all_clipped_low:
             flat_clipped_low = torch.cat(all_clipped_low)
             flat_clipped_high = torch.cat(all_clipped_high)
             total_tokens = len(flat_clipped_low)
             metrics["optim/clip_frac_low"] = flat_clipped_low.sum().item() / total_tokens
             metrics["optim/clip_frac_high"] = flat_clipped_high.sum().item() / total_tokens
             metrics["optim/clip_frac_total"] = (flat_clipped_low | flat_clipped_high).sum().item() / total_tokens
+
+    # Forward server-reported score centering diagnostics (e.g. sc_correction, sc_train_head_mass, sc_tail_ratio).
+    server_metrics = getattr(forward_backward_result, "metrics", None) or {}
+    for key, value in server_metrics.items():
+        if (key.startswith("sc_") or key.startswith("train_rollout_")) and isinstance(value, (int, float)):
+            fval = float(value)
+            if math.isfinite(fval):
+                metrics.setdefault(f"optim/{key}", fval)
 
     return metrics
 

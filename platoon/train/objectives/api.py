@@ -19,16 +19,35 @@ if TYPE_CHECKING:
 LOSS_NORMALIZATION_TOKENS_KEY = "_loss_normalization_tokens"
 
 
-def objective_is_zero_for_zero_advantages(loss_fn: str, loss_fn_config: dict) -> bool:
+_SCORE_CENTERING_CONFIG_KEYS = frozenset(
+    {
+        "score_centering_is",
+        "is_mode",
+        "tis_clip",
+        "score_centering_tis_clip",
+        "mis_low",
+        "score_centering_mis_low",
+        "mis_high",
+        "score_centering_mis_high",
+        "alpha",
+        "score_centering_alpha",
+    }
+)
+
+
+def objective_is_zero_for_zero_advantages(loss_fn: str, loss_fn_config: dict | None) -> bool:
     """Whether zero advantages guarantee a zero objective for a known RL loss.
 
     Unknown options may add an advantage-independent KL/entropy/other term.
     Be conservative until their semantics are explicitly supported here.
     """
 
-    return loss_fn in {"cispo", "ppo", "importance_sampling"} and not (
-        set(loss_fn_config) - {"clip_low_threshold", "clip_high_threshold"}
-    )
+    config = loss_fn_config or {}
+    if loss_fn in {"cispo", "ppo", "importance_sampling"}:
+        return not (set(config) - {"clip_low_threshold", "clip_high_threshold"})
+    if loss_fn == "score_centering":
+        return not (set(config) - _SCORE_CENTERING_CONFIG_KEYS)
+    return False
 
 
 class Objective(Protocol):

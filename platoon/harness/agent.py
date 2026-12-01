@@ -73,6 +73,8 @@ class ChatReply:
     message: Mapping[str, Any]
     # Why generation stopped, for example ``stop``, ``length`` or ``tool_calls``.
     finish_reason: str
+    # Tool-call blocks in the reply that failed to parse.
+    unparsed_tool_calls: int = 0
 
     @property
     def text(self) -> str:

@@ -91,6 +91,10 @@ class RolloutConfig:
     # by verifier shares the episode's outcome instead, and a judge agent or call is refused. ``platoon eval`` sets it
     # from ``inference.judges``; a training config may not turn it off.
     judges: bool = True
+    # Stop the rollout immediately and score 0 reward (without running the grader or nudging the harness) if any
+    # policy completion hits the completion token limit (``stop_reason == "length"``). The truncated completion is
+    # still recorded and remains trainable so the policy learns to avoid hitting the output token limit.
+    stop_on_truncation: bool = True
 
     def __post_init__(self) -> None:
         self.propagate_root_success = bool(self.propagate_root_success)

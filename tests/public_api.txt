@@ -42,6 +42,7 @@ platoon.ChatReply.message: field Mapping[str, Any]
 platoon.ChatReply.reasoning: property str | None
 platoon.ChatReply.text: property str
 platoon.ChatReply.tool_calls: property Sequence[Mapping[str, Any]]
+platoon.ChatReply.unparsed_tool_calls: field int = 0
 platoon.CheckContext: @dataclass(frozen=True) class CheckContext
 platoon.CheckContext.environment: field EnvironmentConfig
 platoon.CheckContext.phase: field Phase

@@ -704,6 +704,9 @@ CREDIT_ESTIMATOR_TEXT: dict[str, str] = {
     "group": "The workflow's own credit, as an estimator: each member's datums centered on its baseline from the "
     "group's completed root rewards (the group mean, or with the entry's `leave_one_out_baseline` the leave-one-out "
     "mean), value for value. An entry without `credit` gets the same credit from the workflow itself.",
+    "maxrl": "Maximum-likelihood RL group credit: centers each completed member's reward on the group baseline "
+    "(leave-one-out or group mean) and divides by `max(group_mean, min_mean)` when the group's mean reward is "
+    "strictly positive (leaving advantages unscaled when the mean is non-positive).",
     "keyed": "Each agent's rows centered on the mean reward of the group's agents that share its key, any of `task`, "
     "`policy`, `role` and `depth`: under `[task, role]` the root agents on the roots' mean and the subagents on the "
     "subagents'. An agent whose trajectory names spans trains each call of each of its scored spans on that span's "
@@ -736,6 +739,7 @@ NESTED_OPTION_TEXT: dict[str, str] = {
 
 def _credit_estimators(links: Mapping[type, str]) -> list[str]:
     from platoon.train.credit.keyed import KeyedOptions
+    from platoon.train.credit.maxrl import MaxRLOptions
     from platoon.train.credit.registry import BUILTIN_CREDIT_ESTIMATORS
     from platoon.train.credit.reverse_kl import ReverseKLOptions
     from platoon.train.credit.roles import RoleCredit, RoleKL, RolesOptions
@@ -743,6 +747,7 @@ def _credit_estimators(links: Mapping[type, str]) -> list[str]:
 
     # Each estimator's options class, then the option classes they hold, each with a section of its own.
     schemas: dict[str, tuple[type, ...]] = {
+        "maxrl": (MaxRLOptions,),
         "keyed": (KeyedOptions,),
         "reverse_kl": (ReverseKLOptions,),
         "running": (RunningOptions, RunningPriors, StratumPrior),

@@ -543,7 +543,15 @@ def _import_stack() -> bool:
         pass
     torch.set_num_threads(1)
 
-    extra_allow = tinker.types.SampleResponse.model_config.get("extra") == "allow"
+    # On legacy Pydantic Tinker SDKs (0.16.x), SampleResponse must remain extra='allow' so routing_id
+    # survives JSON parsing. On protobuf Tinker SDKs (>=0.36 / 0.40+), clean R3 uses server-side token lookup
+    # and SampleResponse is kept untouched so proto dispatch matches by class identity.
+    from platoon.gateway.core import tinker_uses_legacy_sample_response
+
+    if not tinker_uses_legacy_sample_response():
+        return True
+    model_config = getattr(tinker.types.SampleResponse, "model_config", None)
+    extra_allow = isinstance(model_config, dict) and model_config.get("extra") == "allow"
     if not extra_allow:
         raise RuntimeError(
             "R3: tinker.types.SampleResponse is not extra='allow' in this rollout worker, so the "

@@ -72,10 +72,11 @@ class ScriptedSampler:
     sampled: list[list[int]] = field(default_factory=list)
 
     async def sample_async(self, *, prompt, sampling_params, num_samples):
+        from platoon.testing import sample_response
+
         tokens = self.tokenizer.encode(self.script.pop(0) + "<|im_end|>", add_special_tokens=False)
         self.sampled.append(tokens)
-        sequence = {"stop_reason": "stop", "tokens": tokens, "logprobs": [-0.5] * len(tokens)}
-        return tinker.types.SampleResponse.model_validate({"sequences": [sequence], "type": "sample"})
+        return sample_response(tokens, logprob=-0.5)
 
 
 @pytest.fixture(scope="module")

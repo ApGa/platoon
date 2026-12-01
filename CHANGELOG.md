@@ -8,6 +8,17 @@ release, require a range such as `platoon[tinker,ors]>=0.6,<0.7`.
 
 ### New features
 
+- **Tinker SDK `>=0.40.1` / `tinker-cookbook >=0.7.1`, `tml_v0` (Inkling) support, `credit: maxrl`,
+  `loss_fn: score_centering` + TIS, `stop_on_truncation`, and Harbor/ReAct options.** Upgraded Tinker SDK and
+  `tinker-cookbook` compatibility (clean handle-less R3 `routing_replay` without monkey-patching `SampleResponse`,
+  `bool`→`int64` `TensorData` encoding, and `ParseTermination` / `tml_v0` renderer support). Added built-in
+  `credit: maxrl` (`platoon.train.credit.maxrl`) for maximum-likelihood RL credit assignment on binary-reward
+  environments, native `loss_fn: score_centering` with optional truncated importance sampling (`score_centering_is: tis`,
+  `tis_clip`) and `score_centering/*` diagnostics, `rollout_config.stop_on_truncation` (default `True`: immediately
+  stops truncated rollouts cleanly with reward `0.0` instead of nudging the harness), `environments[].harness_timeout_s`
+  plus Harbor `service_kwargs.agent_timeout_s` and `service_kwargs.prompt_filter`, and `platoon-react` context
+  compaction and strict tool-call options.
+
 - **gVisor sandbox provider (`provider: gvisor`) and gVisor pod services on Singularity/enroot.** Added
   `platoon.sandbox.gvisor.GvisorProvider` adapting `hpc_sandbox.GvisorProvider` (rootless `runsc`, full root
   capabilities inside the Sentry without `--fakeroot` or subordinate ids, built-in `--overlay2`, and `network: none`).
