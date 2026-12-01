@@ -84,13 +84,14 @@ ors = [
     "openreward>=0.1.125",
     "structlog>=25.1",
 ]
-# The Tinker SDK and tinker-cookbook, for training, evaluation, the model gateway and platoon.testing. tinker-cookbook
-# stays below 0.4: 0.4.0 made Renderer.parse_response return a ParseTermination where the gateway reads a bool, and
-# 0.4.2 and later need tinker>=0.22.3 (the SDK upgrade, RFC 0006). The trainer, the renderers and the testing kit's
-# toy tokenizer import torch, transformers and tokenizers themselves (tinker and tinker-cookbook require them too).
+# The Tinker SDK and tinker-cookbook, for training, evaluation, the model gateway and platoon.testing. Kept as an
+# open lower-bounded range rather than pinned to a single SDK version so platoon works across Tinker services on
+# different protocol versions (for example 0.16.1 services as well as hosted Tinker and miles-tinker on 0.36-0.40+).
+# The trainer, the renderers and the testing kit's toy tokenizer import torch, transformers and tokenizers themselves
+# (tinker and tinker-cookbook require them too).
 tinker = [
-    "tinker==0.16.1",
-    "tinker-cookbook>=0.3.0,<0.4",
+    "tinker>=0.16.1",
+    "tinker-cookbook>=0.3.0",
     "tokenizers",
     "torch",
     "transformers",

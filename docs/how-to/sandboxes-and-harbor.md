@@ -220,6 +220,8 @@ configs](configs.md#2-build-on-it-with-extends)):
 | `tool_timeout_s` | 300 | The limit of one tool call (`bash`, `view`, `write`, `edit`, and the tools of the task's MCP servers) for harnesses that use the env's tools |
 | `verifier_timeout_multiplier` | 1.0 | Scales each task's `[verifier] timeout_sec` (default 600) |
 | `agent_timeout_multiplier` | 1.0 | Scales each task's `[agent] timeout_sec`, which bounds the harness ([below](#harness-timeouts-and-crashes)) and, without a rollout `timeout`, a rollout's deadline ([Run it](#4-run-it)) |
+| `agent_timeout_s` | none | Optional per-environment override (in seconds) for each task's `[agent] timeout_sec` before `agent_timeout_multiplier` is applied |
+| `prompt_filter` | none | Optional callable or `module:attr` that rewrites each task's prompt before the harness starts |
 | `reward` | `{primary: reward}` | The [reward contract](#rewards-the-reward-contract-and-log-classifiers): `{primary, components, range, check}`, a reward name, or a list of the names that may train |
 | `verifier_classifiers` | none | Verifier-log patterns that make an outcome `invalid`: a named set (`harbor-common`), `{pattern, kind}` tables, or a list of both |
 | `agent_user` | `refuse` | A task that sets `[agent].user` or `[verifier].user`: `refuse` it, `ignore` the user and run as the sandbox's own user (recorded in the outcome's `ignored_users`), or, since 0.5.0, `honor` it, running each phase as its user as Harbor does ([Users in task sandboxes](#users-in-task-sandboxes)) |

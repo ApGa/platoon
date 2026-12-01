@@ -61,6 +61,7 @@ def test_a_route_whose_entry_names_no_root_role_travels_as_it_did_before():
     expected = asdict(route)
     del expected["agents"]["root_role"]
     del expected["program_options"]  # an entry that sets no program options leaves them out too
+    del expected["harness_timeout_s"]  # an entry that sets no harness_timeout_s leaves it out too
     assert list(payload) == list(expected)
     assert pickle.dumps(payload) == pickle.dumps(expected)
 
