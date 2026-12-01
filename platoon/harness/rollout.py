@@ -342,14 +342,26 @@ async def _run_function_rollout(
     model_gateway = getattr(gateway, "model_gateway", None)
     if model_gateway is None:
         raise TypeError(f"Function harness {harness.ref} needs an in-process model gateway (EmbeddedGateway)")
+    team_setup = None
+    if harness.name == "platoon-harness" and route.placement != "local" and route.harness_options.get("toolchain"):
+        from platoon.harness.builtin.platoon_harness.sandbox import TeamSandboxSetup
+
+        team_setup = await TeamSandboxSetup.prepare(route=route, service=service, gateway=gateway)
     async with contextlib.AsyncExitStack() as cleanup:
-        session = await service.open(task, rollout_id=rollout_id)
+        if team_setup is not None:
+            cleanup.callback(team_setup.close)
+        session = await open_session(
+            service, task, rollout_id=rollout_id, needs=None if team_setup is None else team_setup.needs
+        )
         cleanup.push_async_callback(_quietly, session.close, f"close env session of {rollout_id}")
         cleanup.push_async_callback(_quietly, gateway.stop, f"stop gateway of {rollout_id}")
         # The agents work on the task with the goal its session runs: an ORS task gets its goal, the env's prompt, only
         # when its session opens, and a subagent's task (a fork of its parent's) records its parent's goal.
         task = recorded_task(task, session)
         base_url = await gateway.start()
+        if team_setup is not None and team_setup.socket_path is not None:
+            serve_unix = getattr(gateway, "serve_unix")
+            await serve_unix(team_setup.socket_path, rollout_id=rollout_id)
         root = gateway.open_agent(
             rollout_id=rollout_id,
             trajectory_id=str(uuid.uuid4()),
@@ -368,6 +380,8 @@ async def _run_function_rollout(
             on_harness_exit=route.on_harness_exit,
         )
         episode = Episode(task=task, session=session, config=config, route=route, runtime=runtime, root=root)
+        if team_setup is not None:
+            episode._team_sandbox_setup = team_setup  # type: ignore[attr-defined]
         try:
             program = resolve_program(route.program)
             try:  # the route's options, parsed again here against the program's schema: what ep.options gives
@@ -379,6 +393,9 @@ async def _run_function_rollout(
                 outcome = await program.fn(episode)
             if not isinstance(outcome, Outcome):
                 raise TypeError(f"Program {route.program!r} returned {type(outcome).__name__}, not an Outcome")
+        except HarnessSetupError as exc:
+            logger.error("episode program %s setup failed: %s", route.program, exc)
+            outcome = Outcome.infra("harness_setup", reason=str(exc))
         except HarnessSpecError as exc:  # its harness cannot run with this run's settings: a config error, not a crash
             logger.error("episode program %s cannot run its harness: %s", route.program, exc)
             outcome = Outcome.infra("harness_config", reason=str(exc))

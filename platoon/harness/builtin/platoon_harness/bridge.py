@@ -54,6 +54,9 @@ from platoon_harness.team import Command, trainable_problems
 import platoon as pt
 from platoon.extensions import ExtensionError
 from platoon.gateway.core import BUDGET_STOP_PREFIX
+from platoon.harness.inline import agent_timeout
+from platoon.harness.runner import Placement
+from platoon.harness.toolchains import check_name as check_toolchain_name
 from platoon.rewards import zero_subagent_rewards
 from platoon.train.credit.registry import resolve_credit_estimator
 from platoon.utils.scratch import mkdtemp
@@ -62,6 +65,7 @@ from platoon.utils.subagent_rewards import propagate_root_success
 from . import NAME, team_harness
 from .authority import BRIDGE, HANDOFF, PlatoonAuthority, normalize, result_of
 from .finalize import EPISODE, GRADER, Record, finalize
+from .sandbox import TeamSandboxSetup, resolve_team_placement, run_in_sandbox
 
 # Who acts in each rollout's session.
 PRINCIPAL = "program:platoon"
@@ -73,6 +77,10 @@ UNMINTABLE = ("fork", "child_grading", "child_access", "max_depth", "child_max_s
 REWARD_PROCESSORS = (None, "platoon-delegation")
 
 
+# The options harness_options accepts for ``platoon-harness``.
+HARNESS_OPTIONS = frozenset({"team", "rewards", "toolchain", "memory_mb"})
+
+
 @dataclass(eq=False)
 class Bridge:
     """What the program hands its root harness, and the root its members: the team, the rollout's working
@@ -80,10 +88,14 @@ class Bridge:
     authority and the session; and what kept the session from starting, if anything did."""
 
     team: Team
-    cwd: Path
+    cwd: Path | None
     name: str
+    placement: Placement = "local"
+    sandbox_setup: TeamSandboxSetup | None = None
+    timeout_s: float | None = None
     authority: PlatoonAuthority | None = None
     session: Session | None = None
+    session_imported: bool = False
     refusal: Exception | None = None
 
 
@@ -149,8 +161,29 @@ def _problems(environment: Any, phase: str) -> Iterator[str]:
     if not isinstance(harness, str) or not _is_ours(harness):
         yield f"harness: program {NAME} runs harness {NAME}, and this entry names {harness!r}"
     options = environment.harness_options
-    for key in sorted(options.keys() - {"team", "rewards"}):
-        yield f"harness_options.{key}: harness {NAME} takes `team` and `rewards` alone"
+    for key in sorted(options.keys() - HARNESS_OPTIONS):
+        yield f"harness_options.{key}: harness {NAME} takes `team`, `rewards`, `toolchain` and `memory_mb` alone"
+    placement = getattr(environment, "placement", "auto")
+    toolchain = options.get("toolchain")
+    if toolchain is not None:
+        if not isinstance(toolchain, str) or not toolchain:
+            yield "harness_options.toolchain: must be a toolchain name or an absolute directory path"
+        else:
+            try:
+                check_toolchain_name(toolchain)
+            except ValueError as error:
+                yield f"harness_options.toolchain: {error}"
+        if placement == "local":
+            yield "harness_options.toolchain: placement local runs on the rollout host and takes no sandbox toolchain"
+    elif placement == "task_sandbox":
+        yield (
+            "harness_options.toolchain: placement task_sandbox needs a toolchain holding platoon-harness and the "
+            "team's harnesses"
+        )
+    if "memory_mb" in options:
+        memory_mb = options["memory_mb"]
+        if isinstance(memory_mb, bool) or not isinstance(memory_mb, int) or memory_mb <= 0:
+            yield f"harness_options.memory_mb: must be a positive integer, got {memory_mb!r}"
     try:
         team = load(options.get("team"))
     except ConfigError as error:
@@ -179,7 +212,9 @@ def _problems(environment: Any, phase: str) -> Iterator[str]:
                 "repository: name it absolutely, or by a name on PATH"
             )
         spawned = sorted(parent for parent in team.spawners(name) if team.spawners(parent))
-        if entry is not None and role.on_parent_exit == "adopt" and spawned:  # under several, every agent is minted
+        if (
+            entry is not None and placement != "task_sandbox" and role.on_parent_exit == "adopt" and spawned
+        ):  # under several or in a task sandbox, non-entry agents are minted
             yield (
                 f"team roles.{name}.on_parent_exit: platoon's spawn of an agent of "
                 f"{' or '.join(f'`{parent}`' for parent in spawned)} returns only once the agent's children have "
@@ -193,11 +228,16 @@ def _problems(environment: Any, phase: str) -> Iterator[str]:
             "agents.child_grading: platoon runs a child's verifier on the child's harness and options, and a team's "
             "child's are that child, so its own end would be its verdict"
         )
-    if entry is None:
+    if entry is None or placement == "task_sandbox":
         defaults = type(agents)()
+        why = (
+            "a team that starts several agents mints them"
+            if entry is None
+            else "a team in a task sandbox mints its members"
+        )
         for setting in UNMINTABLE:
             if getattr(agents, setting) != getattr(defaults, setting):
-                yield f"agents.{setting}: a team that starts several agents mints them, and a mint cannot honour it"
+                yield f"agents.{setting}: {why}, and a mint cannot honour it"
     yield from _reward_problems(environment, team, phase)
 
 
@@ -275,6 +315,15 @@ async def _root(ctx: pt.AgentContext, bridge: Bridge) -> pt.AgentResult:
     """Run the team's session, whose entry agent, if it starts one, runs on the root's own endpoint."""
 
     entry, starting = entry_of(bridge.team), bridge.team.recipients()
+    if bridge.placement == "task_sandbox":
+        assert bridge.sandbox_setup is not None
+        return await run_in_sandbox(
+            ctx,
+            bridge,
+            entry=entry,
+            setup=bridge.sandbox_setup,
+            timeout_s=bridge.timeout_s,
+        )
     try:
         authority = bridge.authority = PlatoonAuthority(ctx, bridge, entry=entry)
         session = await Session.start(
@@ -399,32 +448,49 @@ async def run_episode(ep: pt.EpisodeContext) -> pt.Outcome:
     if ep.config.propagate_root_success:
         ep.add_finalizer(propagate_root_success)  # ty: ignore[invalid-argument-type]
     producers = {role: producer for role, (producer, _) in rewards.items()}
-    bridge = Bridge(team=load(options["team"]), cwd=Path(mkdtemp("platoon-harness-rollout-")), name=ep.root.agent_id)
+    placement = resolve_team_placement(ep.route.placement, ep.session, has_toolchain=bool(options.get("toolchain")))
+    sandbox_setup: TeamSandboxSetup | None = None
+    if placement == "task_sandbox":
+        sandbox_setup = getattr(ep, "_team_sandbox_setup", None)
+        if sandbox_setup is None:
+            sandbox_setup = await TeamSandboxSetup.prepare(route=ep.route, service=None, gateway=None)  # type: ignore[arg-type]
+        if hasattr(ep.root, "policy_only"):
+            ep.root.policy_only = True
+    bridge = Bridge(
+        team=load(options["team"]),
+        cwd=None if placement == "task_sandbox" else Path(mkdtemp("platoon-harness-rollout-")),
+        name=ep.root.agent_id,
+        placement=placement,
+        sandbox_setup=sandbox_setup,
+        timeout_s=agent_timeout(ep.config, ep.session) if placement == "task_sandbox" else None,
+    )
 
     async def finalizing(collection: pt.TrajectoryCollection) -> None:
-        if bridge.session is not None:  # else nothing of ours ran
+        if bridge.session is not None or bridge.session_imported:  # else nothing of ours ran
             await finalize(collection, bridge.name, producers)
 
     ep.add_finalizer(finalizing)
     try:
-        await asyncio.to_thread(_commit_nothing, bridge.cwd)
+        if bridge.cwd is not None:
+            await asyncio.to_thread(_commit_nothing, bridge.cwd)
         await ep.run(options={BRIDGE: bridge})
         if bridge.refusal is not None:
             raise bridge.refusal
         outcome = await ep.grade()
-        if bridge.session is None:  # the root was cut before its session started
+        if bridge.session is None and not bridge.session_imported:  # the root was cut before its session started
             return outcome
-        assert bridge.authority is not None
+        child_grades = await bridge.authority.grades() if bridge.authority is not None else {}
         async with Session.attach(bridge.name) as ended:
             record = await Record.read(ended)
-            await _write_grades(ended, record, outcome, await bridge.authority.grades())
+            await _write_grades(ended, record, outcome, child_grades)
             if record.closed is not None:  # else the root was cut first: no team reward, and no agent ended
                 judge = _judge(ep) if rewards and ep.judges else None
                 for producer, params in {producer: params for producer, params in rewards.values()}.items():
                     await _imported(producer)(ended, EPISODE, judge=judge, **params)
         return outcome
     finally:
-        await asyncio.to_thread(shutil.rmtree, bridge.cwd, ignore_errors=True)
+        if bridge.cwd is not None:
+            await asyncio.to_thread(shutil.rmtree, bridge.cwd, ignore_errors=True)
 
 
 def _commit_nothing(cwd: Path) -> None:

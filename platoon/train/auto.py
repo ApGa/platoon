@@ -948,6 +948,7 @@ def harness_toolchains(environments: Sequence[EnvironmentConfig]) -> list[str]:
     stages on its node before its first rollout (:func:`platoon.harness.toolchains.prestage`).  Training and
     evaluation run the same harnesses (``eval_overrides`` changes their options only), so this covers both."""
 
+    from platoon.harness.function import FunctionHarness
     from platoon.harness.registry import get_harness
     from platoon.harness.spec import HarnessSpec
     from platoon.harness.toolchains import is_named
@@ -959,7 +960,16 @@ def harness_toolchains(environments: Sequence[EnvironmentConfig]) -> list[str]:
                 harness = get_harness(ref)
             except (ValueError, OSError, ImportError, AttributeError):
                 continue  # refused where the route is built, with its own error
-            toolchain = harness.install.toolchain if isinstance(harness, HarnessSpec) else None
+            toolchain: str | None = None
+            if isinstance(harness, HarnessSpec):
+                toolchain = harness.install.toolchain
+            elif (
+                isinstance(harness, FunctionHarness)
+                and harness.name == "platoon-harness"
+                and environment.placement != "local"
+            ):
+                configured = environment.harness_options.get("toolchain")
+                toolchain = configured if isinstance(configured, str) and configured else None
             if toolchain is not None and is_named(toolchain):
                 names.append(toolchain)
     return list(dict.fromkeys(names))
