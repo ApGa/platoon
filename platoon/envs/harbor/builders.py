@@ -1041,6 +1041,16 @@ def _build_oci_podman(
         "--storage-opt",
         "overlay.ignore_chown_errors=true",
     ]
+    runsc = _runsc_binary()
+    if runsc is not None:
+        base_cmd.extend(
+            [
+                f"--runtime={runsc}",
+                "--runtime-flag=ignore-cgroups",
+                "--runtime-flag=network=host",
+                "--runtime-flag=platform=systrap",
+            ]
+        )
     sub_runner.run(
         [*base_cmd, "build", "--format", "docker", "--isolation", "oci", "--network=host", "-t", tag, "-f", "Dockerfile", "."],
         cwd=context,
@@ -1427,6 +1437,10 @@ def _docker_binary() -> str:
 
 def _podman_binary() -> str | None:
     return os.environ.get("PLATOON_PODMAN") or shutil.which("podman")
+
+
+def _runsc_binary() -> str | None:
+    return os.environ.get("PLATOON_RUNSC") or shutil.which("runsc")
 
 
 def _rmtree_force(path: Path) -> None:
