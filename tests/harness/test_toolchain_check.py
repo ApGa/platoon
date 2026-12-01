@@ -248,6 +248,7 @@ def test_platoon_rollout_refuses_before_any_rollout(tmp_path, monkeypatch, capsy
                 "num_retries": 0,
                 "condenser": "none",
                 "condenser_max_tokens": 0,
+                "reasoning_effort": "default",
             }
         }
     }
@@ -292,6 +293,7 @@ def test_platoon_rollout_records_the_options_of_the_split_it_runs(tmp_path, monk
                 "num_retries": 5,
                 "condenser": "none",
                 "condenser_max_tokens": 0,
+                "reasoning_effort": "default",
             }
         }
     }

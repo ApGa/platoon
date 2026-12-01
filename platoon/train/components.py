@@ -1200,8 +1200,8 @@ def harness_time_limit_s(task: Task, rollout: str | None) -> float | None:
     harness with these limits, so a rollout of the environment's own, which runs its harness as it likes, gets None,
     as does a harness that neither limits.  So does a harness, a function or a TOML spec, that an episode program of
     the environment's own runs (any but :data:`PLATOON_PROGRAMS`), which may run more after the root agent, such as
-    judges, that no limit bounds.  A spec or service that cannot say is logged once and limits nothing: then the other limit counts,
-    or none, and the deadline is never shorter than the harness's time."""
+    judges, that no limit bounds.  A spec or service that cannot say is logged once and limits nothing: then the other
+    limit counts, or none, and the deadline is never shorter than the harness's time."""
 
     if rollout is None or not isinstance(getattr(task, "misc", None), Mapping):  # nothing to go by
         return None

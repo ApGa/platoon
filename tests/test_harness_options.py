@@ -25,6 +25,7 @@ DEFAULTS = {
     "num_retries": 0,
     "condenser": "none",
     "condenser_max_tokens": 0,
+    "reasoning_effort": "default",
 }
 ADAPTER = {"reasoning_replay": False, "request_timeout_s": 300, "num_retries": 5}  # Harbor's openhands-sdk adapter
 WHERE = "environments.0.harness_options"
