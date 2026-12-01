@@ -159,7 +159,9 @@ def parse_worker_node(spec: str) -> WorkerNodeSpec:
     target = text if "://" in text else f"tcp://{text}"
     parsed = urlsplit(target)
     if parsed.scheme not in ("tcp", "http"):
-        raise ValueError(f"unsupported worker node scheme {parsed.scheme!r} in {raw!r}; use host:port or tcp://host:port")
+        raise ValueError(
+            f"unsupported worker node scheme {parsed.scheme!r} in {raw!r}; use host:port or tcp://host:port"
+        )
     if not parsed.hostname:
         raise ValueError(f"worker node spec {raw!r} is missing a host")
     try:
@@ -511,7 +513,9 @@ class RemoteWorkerPool:
         # Prefer nodes with lower relative utilization (in_flight / slots); when slots is unset, normalize by the
         # largest known slot cap (or 64) so capped and uncapped nodes share work smoothly.
         known_caps = [n.effective_slots for n in self._nodes if n.effective_slots is not None]
-        denom = float(node.effective_slots if node.effective_slots is not None else (max(known_caps) if known_caps else 64))
+        denom = float(
+            node.effective_slots if node.effective_slots is not None else (max(known_caps) if known_caps else 64)
+        )
         tie = (node.index - self._rr_cursor) % len(self._nodes)
         return (node.in_flight / denom, node.in_flight, tie)
 
@@ -697,7 +701,12 @@ class RemoteWorkerPool:
                 last_error = exc
                 exclude.add(node.index)
                 self._mark_unhealthy(node, base_backoff=3.0)
-                logger.warning("worker node %s could not launch %s (%s); trying another node", node.spec.label, request.request_id, exc)
+                logger.warning(
+                    "worker node %s could not launch %s (%s); trying another node",
+                    node.spec.label,
+                    request.request_id,
+                    exc,
+                )
             finally:
                 await self._release(node)
         raise RemoteLaunchError(str(last_error) if last_error is not None else "all worker nodes failed to launch")
@@ -749,7 +758,9 @@ class RemoteWorkerPool:
             }
             if self.token:
                 header["token"] = self.token
-            await asyncio.wait_for(write_frame(writer, header, payload), timeout=max(30.0, self.connect_timeout_seconds))
+            await asyncio.wait_for(
+                write_frame(writer, header, payload), timeout=max(30.0, self.connect_timeout_seconds)
+            )
             for policy, (ver, _) in unsynced.items():
                 node.synced_bindings[policy] = max(node.synced_bindings.get(policy, -1), ver)
 

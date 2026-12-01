@@ -8,6 +8,15 @@ release, require a range such as `platoon[tinker,ors]>=0.6,<0.7`.
 
 ### New features
 
+- **Multi-node rollout workers (`platoon worker-daemon` and `workflow_config.worker_nodes`).** Added a cluster-agnostic
+  TCP worker daemon (`platoon.train.workers.daemon`) and remote worker pool (`platoon.train.workers.remote`) so
+  `rollout_isolation: process` can fan rollout subprocesses and task sandboxes across multiple nodes on any cluster
+  (Slurm, PBS, or bare metal) with a shared filesystem. Configure endpoints via
+  `train.workflow_config.worker_nodes` / `eval.workflow_config.worker_nodes` or `PLATOON_WORKER_NODES`
+  (comma-separated `local[?slots=N]` and `[tcp://]host:port[?slots=N]` entries; optional shared-secret auth via
+  `PLATOON_WORKER_TOKEN` / `--token`), with least-loaded slot scheduling, per-node forkserver preloading, thread-safe
+  atomic sampling-binding publication, and automatic crash/disconnect failover.
+
 - **gVisor sandbox provider (`provider: gvisor`) and gVisor pod services on Singularity/enroot.** Added
   `platoon.sandbox.gvisor.GvisorProvider` adapting `hpc_sandbox.GvisorProvider` (rootless `runsc`, full root
   capabilities inside the Sentry without `--fakeroot` or subordinate ids, built-in `--overlay2`, and `network: none`).

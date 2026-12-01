@@ -245,7 +245,9 @@ class RolloutStartup:
             logger.warning("could not stage the toolchains %s ahead of the rollouts", self.toolchains, exc_info=error)
         if self._remote_staging is not None:
             if (rem_err := self._remote_staging.exception()) is not None:
-                logger.warning("could not stage the toolchains %s on remote worker nodes", self.toolchains, exc_info=rem_err)
+                logger.warning(
+                    "could not stage the toolchains %s on remote worker nodes", self.toolchains, exc_info=rem_err
+                )
             else:
                 for node_label, status in (self._remote_staging.result() or {}).items():
                     if status != "ok":

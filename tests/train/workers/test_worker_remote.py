@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import os
 import pickle
 import signal
@@ -11,7 +10,6 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any
 
 import pytest
 from fakes.workers import worker_request
@@ -22,10 +20,7 @@ from platoon.train.reaping import RunReaper
 from platoon.train.startup import RolloutStartup
 from platoon.train.workers.binding import read_binding
 from platoon.train.workers.daemon import WorkerDaemon
-from platoon.train.workers.protocol import PROTOCOL_VERSION, RolloutWorkerRequest, RolloutWorkerResponse
 from platoon.train.workers.remote import (
-    DEFAULT_DAEMON_PORT,
-    RemoteWorkerPool,
     WorkerNodeSpec,
     _rpc_once,
     forwarded_trainer_env,
@@ -36,7 +31,6 @@ from platoon.train.workers.remote import (
     signal_remote_nodes_sync,
 )
 from platoon.train.workers.supervisor import RolloutWorkerSupervisor
-from platoon.utils.rollout_workload import RolloutWorkload
 
 _REMOTE_STUB_CODE = """\
 from __future__ import annotations
@@ -546,7 +540,7 @@ def test_cli_worker_daemon_help():
 def test_concurrent_publish_binding_thread_safe(tmp_path: Path):
     import concurrent.futures
 
-    from platoon.train.workers.binding import publish_binding, read_binding
+    from platoon.train.workers.binding import publish_binding
 
     target = str(tmp_path / "model_binding.pkl")
     daemon = WorkerDaemon(host="127.0.0.1", port=0, scratch_dir=str(tmp_path / "daemon-ipc"))
@@ -566,4 +560,3 @@ def test_concurrent_publish_binding_thread_safe(tmp_path: Path):
     assert isinstance(client, dict) and 0 <= version < 64
     d_client, d_version = read_binding(str(tmp_path / "daemon-ipc" / "model_binding.pkl"))
     assert d_client == {"client": "concurrent"} and d_version == 7
-

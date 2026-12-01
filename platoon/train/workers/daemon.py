@@ -175,7 +175,9 @@ class WorkerDaemon:
                 await asyncio.wait_for(self._server.wait_closed(), timeout=2.0)
             self._server = None
         if self._active_runs:
-            logger.info("cancelling %d active rollout(s) on %s for daemon shutdown", len(self._active_runs), self.hostname)
+            logger.info(
+                "cancelling %d active rollout(s) on %s for daemon shutdown", len(self._active_runs), self.hostname
+            )
             tasks = list(self._active_runs)
             for task in tasks:
                 task.cancel()
@@ -477,7 +479,9 @@ async def serve_worker_daemon(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run a Platoon multi-node rollout worker daemon.")
     parser.add_argument("--host", default="0.0.0.0", help="Bind address (default: 0.0.0.0)")
-    parser.add_argument("--port", type=int, default=DEFAULT_DAEMON_PORT, help=f"TCP port (default: {DEFAULT_DAEMON_PORT})")
+    parser.add_argument(
+        "--port", type=int, default=DEFAULT_DAEMON_PORT, help=f"TCP port (default: {DEFAULT_DAEMON_PORT})"
+    )
     parser.add_argument("--slots", type=int, default=None, help="Optional max concurrent rollout workers on this node")
     parser.add_argument("--token", default=None, help="Shared secret token (default: PLATOON_WORKER_TOKEN env var)")
     parser.add_argument("--log-level", default="INFO", help="Logging level (default: INFO)")

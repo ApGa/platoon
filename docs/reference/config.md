@@ -367,6 +367,7 @@ Each task is rolled out `group_size` times; a rollout's advantage is its reward 
 | `worker_binding_poll_seconds` | float | `5.0` | How often a worker re-checks the published sampling-client binding. |
 | `worker_unbounded_rollout_budget_seconds` | float | `86400.0` | Child budget of a rollout that no time limit bounds: rollout_config.timeout is null, and its harness has no limit of its own (neither its spec's timeout_s nor the task's own agent time limit), or the rollout is a function, or a function harness's episode program, of the environment's own, whose limits platoon cannot know, or its environment service does not say what it needs beyond the harness (rollout_overhead_s). |
 | `worker_python_env_isolation` | bool | `false` | Wrap the rollout in isolated_rollout_python_environment(). |
+| `worker_nodes` | list[str] | `[]` | Optional multi-node rollout worker endpoints (`local[?slots=N]` or `[tcp://]host:port[?slots=N]`). Empty list falls back to `PLATOON_WORKER_NODES` env var, or local single-node execution when unset. |
 
 <a id="refillconfig"></a>
 
