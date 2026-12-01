@@ -49,6 +49,7 @@ from platoon.envs.harbor.compose import (
     unread_compose_files,
 )
 from platoon.envs.harbor.host_network import host_network_problem
+from platoon.sandbox.network import NETWORK_MODES, NetworkMode, NetworkPolicy, normalize_host_entries
 from platoon.task import Task
 
 logger = logging.getLogger(__name__)
@@ -195,6 +196,15 @@ class VerifierEnvironment:
     cpus: float | None = None
     memory_mb: int | None = None
     gpus: int = 0
+    network_policy: NetworkPolicy | None = None
+
+    def __post_init__(self) -> None:
+        if self.network_policy is None:
+            object.__setattr__(
+                self,
+                "network_policy",
+                NetworkPolicy(mode="no-network" if self.network == "none" else "public"),
+            )
 
     @property
     def bundled_tests(self) -> bool:
@@ -240,6 +250,24 @@ class HarborTask:
     collect: tuple[CollectHook, ...] = ()
     # The network of a stack while it is graded in its agents' own sandbox: [verifier].network_mode, else the task's.
     verifier_network: Network = "host"
+    # Full Harbor network policies for [environment], [agent], and [verifier] (including allowed_hosts).
+    environment_network_policy: NetworkPolicy = field(default_factory=NetworkPolicy)
+    agent_network_policy: NetworkPolicy | None = None
+    verifier_network_policy: NetworkPolicy | None = None
+
+    def __post_init__(self) -> None:
+        if self.agent_network_policy is None:
+            object.__setattr__(
+                self,
+                "agent_network_policy",
+                NetworkPolicy(mode="no-network" if self.network == "none" else "public"),
+            )
+        if self.verifier_network_policy is None:
+            object.__setattr__(
+                self,
+                "verifier_network_policy",
+                NetworkPolicy(mode="no-network" if self.verifier_network == "none" else "public"),
+            )
 
     @property
     def main(self) -> MainService | None:
@@ -392,6 +420,9 @@ class HarborTask:
 
         verifier_timeout_s = _value(verifier, "timeout_sec", (int, float), "[verifier]")
         healthcheck = _value(environment, "healthcheck", dict, "[environment]")
+        env_policy: NetworkPolicy = settings["network_policy"]
+        agent_policy = _phase_network_policy(agent, "[agent]") or env_policy
+        verifier_policy = _phase_network_policy(verifier, "[verifier]") or env_policy
         return cls(
             task_dir=task_dir,
             name=_value(_value(config, "task", dict, "task.toml") or {}, "name", str, "[task]") or task_dir.name,
@@ -399,7 +430,7 @@ class HarborTask:
             docker_image=_value(environment, "docker_image", str, "[environment]"),
             workdir=settings["workdir"],
             env=settings["env"],
-            network=_phase_network(agent, "[agent]") or settings["network"],
+            network=_policy_to_legacy_network(agent_policy),
             cpus=settings["cpus"],
             memory_mb=settings["memory_mb"],
             gpus=settings["gpus"],
@@ -420,7 +451,10 @@ class HarborTask:
             index=dict(index or {}),
             compose=plan,
             collect=hooks,
-            verifier_network=_phase_network(verifier, "[verifier]") or settings["network"],
+            verifier_network=_policy_to_legacy_network(verifier_policy),
+            environment_network_policy=env_policy,
+            agent_network_policy=agent_policy,
+            verifier_network_policy=verifier_policy,
         )
 
     def to_task(self, task_id: str) -> Task:
@@ -676,10 +710,12 @@ def _check_linux(environment: dict[str, Any], where: str) -> None:
 def _environment_settings(table: dict[str, Any], where: str) -> dict[str, Any]:
     """The sandbox settings of an ``[environment]`` table (or ``[verifier.environment]``, which has its schema)."""
 
+    policy = _baseline_network_policy(table, where)
     return {
         "workdir": _value(table, "workdir", str, where),
         "env": _string_map(table, "env", where),
-        "network": _network(table, where),
+        "network": _policy_to_legacy_network(policy),
+        "network_policy": policy,
         "cpus": _value(table, "cpus", (int, float), where),
         "memory_mb": _memory_mb(table, where),
         "gpus": _value(table, "gpus", int, where) or 0,
@@ -705,7 +741,9 @@ def _verifier_environment(
     if table is not None:
         _check_linux(table, "[verifier.environment]")
     settings = _environment_settings(effective, "[verifier.environment]" if table is not None else "[environment]")
-    settings["network"] = _phase_network(verifier, "[verifier]") or settings["network"]
+    effective_policy = _phase_network_policy(verifier, "[verifier]") or settings["network_policy"]
+    settings["network_policy"] = effective_policy
+    settings["network"] = _policy_to_legacy_network(effective_policy)
     if table is not None and (image := _value(table, "docker_image", str, "[verifier.environment]")):
         return VerifierEnvironment(image_source="verifier_image", docker_image=image, **settings)
     built = [name for name in VERIFIER_BUILD_FILES if (task_dir / TESTS_DIR / name).is_file()]
@@ -798,24 +836,61 @@ def _artifacts(config: dict[str, Any], plan: ComposePlan | None = None) -> tuple
     return tuple(artifacts)
 
 
-def _network(table: dict[str, Any], where: str = "[environment]") -> Network:
+def _policy_to_legacy_network(policy: NetworkPolicy) -> Network:
+    return "none" if policy.is_offline else "host"
+
+
+def _allowed_hosts(table: dict[str, Any], where: str) -> tuple[str, ...] | None:
+    raw = table.get("allowed_hosts")
+    if raw is None:
+        return None
+    if not isinstance(raw, list):
+        raise HarborTaskError(f"{where}.allowed_hosts must be list, got {raw!r}")
+    try:
+        return normalize_host_entries(raw, field_name=f"{where}.allowed_hosts")
+    except ValueError as exc:
+        raise HarborTaskError(str(exc)) from None
+
+
+def _network_policy(mode: str, allowed_hosts: tuple[str, ...] | None, where: str) -> NetworkPolicy:
+    if mode not in NETWORK_MODES:
+        raise HarborTaskError(f"{where}.network_mode must be public, allowlist or no-network, got {mode!r}")
+    if mode != "allowlist" and allowed_hosts is not None:
+        raise HarborTaskError(f"{where}.allowed_hosts is only valid when {where}.network_mode = 'allowlist'")
+    resolved_mode: NetworkMode = mode  # type: ignore[assignment]
+    return NetworkPolicy(mode=resolved_mode, allowed_hosts=allowed_hosts or ())
+
+
+def _baseline_network_policy(table: dict[str, Any], where: str = "[environment]") -> NetworkPolicy:
     mode = _value(table, "network_mode", str, where)
+    allowed = _allowed_hosts(table, where)
+    allow_internet = _value(table, "allow_internet", bool, where)
     if mode is None:
-        return "none" if _value(table, "allow_internet", bool, where) is False else "host"
-    return _network_mode(mode, where)
+        if allowed is not None:
+            raise HarborTaskError(f"{where}.allowed_hosts is only valid when {where}.network_mode = 'allowlist'")
+        return NetworkPolicy(mode="no-network" if allow_internet is False else "public")
+    return _network_policy(mode, allowed, where)
+
+
+def _phase_network_policy(table: dict[str, Any], where: str) -> NetworkPolicy | None:
+    """``[agent]`` and ``[verifier]`` may override their phase's network policy; None when unset."""
+
+    mode = _value(table, "network_mode", str, where)
+    allowed = _allowed_hosts(table, where)
+    if mode is None:
+        if allowed is not None:
+            raise HarborTaskError(f"{where}.allowed_hosts is only valid when {where}.network_mode = 'allowlist'")
+        return None
+    return _network_policy(mode, allowed, where)
+
+
+def _network(table: dict[str, Any], where: str = "[environment]") -> Network:
+    return _policy_to_legacy_network(_baseline_network_policy(table, where))
 
 
 def _phase_network(table: dict[str, Any], where: str) -> Network | None:
-    """``[agent]`` and ``[verifier]`` may override their phase's network (``network_mode``); None when unset."""
-
-    mode = _value(table, "network_mode", str, where)
-    return None if mode is None else _network_mode(mode, where)
-
-
-def _network_mode(mode: str, where: str) -> Network:
-    if mode not in ("public", "allowlist", "no-network"):
-        raise HarborTaskError(f"{where}.network_mode must be public, allowlist or no-network, got {mode!r}")
-    return "none" if mode == "no-network" else "host"  # allowlists are not enforced
+    policy = _phase_network_policy(table, where)
+    return None if policy is None else _policy_to_legacy_network(policy)
 
 
 def _memory_mb(environment: dict[str, Any], where: str = "[environment]") -> int | None:

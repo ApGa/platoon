@@ -600,6 +600,9 @@ class EnvironmentConfig:
     eval_overrides: EvalOverrides = field(default_factory=EvalOverrides)
     # How the function harness's subagents run.
     agents: AgentTreeConfig = field(default_factory=AgentTreeConfig)
+    # Declarative trajectory safety guard (:class:`~platoon.guards.web_guard.WebGuardConfig`): checks runtime egress
+    # proxy denials and agent tool calls for blocked hosts, reward tampering, code/repo fetching, or custom patterns.
+    web_guard: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         where = f"environment {self.name!r}" if self.name else "environment"
@@ -700,6 +703,14 @@ class EnvironmentConfig:
                 f"spaces; got {bad}"
             )
         self.exclude_tasks = list(dict.fromkeys(self.exclude_tasks))  # in order, each once
+        if self.web_guard is not None:
+            from platoon.guards.web_guard import WebGuardConfig
+
+            try:
+                validated = WebGuardConfig.coerce(self.web_guard)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"{where}: {exc}") from exc
+            self.web_guard = validated.to_dict() if validated is not None else None
 
     @property
     def label(self) -> str:
@@ -1081,6 +1092,7 @@ class EnvironmentRoute:
     harness_options: dict[str, Any] = field(default_factory=dict)
     harness_timeout_s: float | None = None
     agents: AgentTreeConfig = field(default_factory=AgentTreeConfig)
+    web_guard: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         # Routes travel as plain dicts in Task.misc (asdict); rebuild the nested configs.
@@ -1090,13 +1102,15 @@ class EnvironmentRoute:
         object.__setattr__(self, "harness_options", dict(self.harness_options or {}))
         if self.harness_timeout_s is not None:
             object.__setattr__(self, "harness_timeout_s", float(self.harness_timeout_s))
+        if self.web_guard is not None:
+            object.__setattr__(self, "web_guard", copy.deepcopy(dict(self.web_guard)))
 
     def attach(self, task: Task) -> Task:
         """A shallow copy of ``task`` whose misc carries this route (the original is left untouched).
 
         The route travels as the plain values of its fields (``asdict``), without an ``agents.root_role`` its entry
-        leaves unset, without ``program_options`` when it has none, and without ``harness_timeout_s`` when unset: a
-        config that sets none keeps every rollout request's bytes."""
+        leaves unset, and without ``program_options``, ``harness_timeout_s``, or ``web_guard`` when unset: a config
+        that sets none keeps every rollout request's bytes."""
 
         payload = asdict(self)
         if self.agents.root_role is None:
@@ -1105,6 +1119,8 @@ class EnvironmentRoute:
             del payload["program_options"]
         if self.harness_timeout_s is None:
             del payload["harness_timeout_s"]
+        if self.web_guard is None:
+            del payload["web_guard"]
         routed = copy.copy(task)
         routed.misc = {**task.misc, ROUTE_MISC_KEY: payload}
         return routed
