@@ -276,6 +276,7 @@ def test_a_renderer_that_takes_no_effort_renders_the_call_as_it_would_without_on
     assert first == second
     assert "ignores chat_template_kwargs ['reasoning_effort']" in caplog.text
 
+
 def test_context_window_clamps_and_rejects_overflow(make_gateway, sampler):
     sampler.script = [Completion("ok")]
     gateway = make_gateway(context_window_length=64)
