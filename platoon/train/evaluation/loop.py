@@ -47,23 +47,38 @@ async def eval_worker(
     *,
     tracker: StatsTracker,
     rows: _Rows | None = None,
+    shared_permits: Any = None,
 ):
     """One of an evaluation's workers, the tasks that run its groups (training's groups start through the dispatcher;
     a rollout worker process is another thing): run the groups of the rows ``row_queue`` gives, one at a time, until a
     shutdown is requested, record their statistics in ``tracker``, and put each output on ``output_queue``.  With
     ``rows``, a group first takes its entry's group size in rollout permits, and its output goes with the entry and the
-    label of the row it ran (:class:`~platoon.train.dispatch.settled.SettledGroup`)."""
+    label of the row it ran (:class:`~platoon.train.dispatch.settled.SettledGroup`).  When ``shared_permits`` is set,
+    each eval group also reserves from training's shared ``PermitPool`` (after its own eval cap) so concurrent
+    evaluation never spikes total in-flight rollouts past ``train.max_concurrent_rollouts``."""
 
     while not shared_state.shutdown_event.is_set():
         data = await row_queue.get()
         entry, label, group_size = rows.of(data) if rows is not None else (None, None, 0)
         reservation = rows.permits.reserve(group_size) if rows is not None else None
+        shared_reservation = None
         try:
             if reservation is not None:
                 await reservation.ready()
+            if (
+                shared_permits is not None
+                and rows is not None
+                and shared_permits is not rows.permits
+                and group_size > 0
+                and shared_permits.capacity > 0
+            ):
+                shared_reservation = shared_permits.reserve(min(group_size, shared_permits.capacity))
+                await shared_reservation.ready()
             start_time = time.perf_counter()
             output = await run_group_guarded(workflow, data, watchdog=shared_state.watchdog, tracker=tracker)
         finally:
+            if shared_reservation is not None:
+                shared_reservation.withdraw()
             if reservation is not None:
                 reservation.withdraw()
 
@@ -250,6 +265,7 @@ class EvaluationLoop:
                 total_eval_tasks += 1
 
         rows, num_workers = _rows(config, "eval", config.eval.max_concurrent_rollouts)
+        shared_permits = getattr(shared_state, "rollout_permits", None)
         label_stats = {label: _no_groups_yet() for label in self.labels}
 
         # Run eval with TaskGroup - completion monitor will raise TerminateEvalLoop when done
@@ -265,6 +281,7 @@ class EvaluationLoop:
                             output_queue,
                             tracker=self.tracker,
                             rows=rows,
+                            shared_permits=shared_permits,
                         ),
                         name=f"eval_worker_{i}",
                     )
