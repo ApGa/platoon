@@ -705,9 +705,9 @@ def test_a_run_says_how_its_rollouts_start_up(tmp_path, caplog):
     assert any("below the largest group size (16)" in line for line in said)
     assert evaluation.start_limit is group.start_limit
     said = lines(
-        "train.max_starting_rollouts=272", "eval.max_concurrent_rollouts=256", train=group, evaluation=evaluation
+        "train.max_starting_rollouts=256", "eval.max_concurrent_rollouts=256", train=group, evaluation=evaluation
     )
-    assert any("can never bind: no more than 272 rollouts run at once" in line for line in said)
+    assert any("can never bind: no more than 256 rollouts run at once" in line for line in said)
     said = lines("train.max_starting_rollouts=8", train=SimpleNamespace())
     assert any("has no effect on training" in line for line in said)
     assert lines(train=group, evaluation=evaluation) == []

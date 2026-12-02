@@ -84,7 +84,8 @@ async def train_policies(
     run, source = trainer._run, trainer._rollouts
     assert run is not None and source is not None and source.ledger is not None  # the run opened its draws
     # The groups settle into the share ledger, in place of the result queue a lockstep step dequeues from.
-    trainer._dispatch(task_group, shared_state, asyncio.Queue())
+    dispatcher = trainer._dispatch(task_group, shared_state, asyncio.Queue())
+    shared_state.rollout_permits = getattr(getattr(dispatcher, "_rows", None), "permits", None)
     loops._publish_first_bindings(shared_state, train_workflow)
     budget = trainer.config.train.max_concurrent_rollouts
     client_monitor("train").set_configured_concurrency(

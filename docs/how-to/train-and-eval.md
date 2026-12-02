@@ -93,7 +93,7 @@ The settings you will change most:
 | `train.loss_fn`, `train.loss_fn_config` | `cispo`, clip thresholds 0.0 and 5.0 | The loss the service computes in `forward_backward` (`cispo`, `ppo`, `importance_sampling`, `score_centering`, ...); `score_centering` accepts `score_centering_is` (`none` or `tis`) and `tis_clip`; a `loss_fn_config` replaces the default whole, so it names every key its loss takes |
 | `train.max_staleness` | none | How many steps rollouts may run ahead of training, and how many policy versions old their data may be before it is dropped; none sets no limit. An environment may raise its own groups' bound ([Settings per environment](#settings-per-environment)) |
 | `train.stale_filter` | `group` | What a too-old group loses: `group`, the whole group, judged by its oldest datum; `datum` (experimental), only its datums beyond the bound, each judged by the oldest version its own model calls sampled ([Per-datum stale masks](#per-datum-stale-masks-experimental)) |
-| `train.max_concurrent_rollouts` | `batch_size × group_size` | Rollouts in flight at once, the permits the groups share: each rollout holds one until it ends, or under `permit_release: group` a group holds its size of them until it ends (`eval.max_concurrent_rollouts`, 256 by default, for an evaluation) |
+| `train.max_concurrent_rollouts` | `batch_size × group_size` | Rollouts in flight at once, the permits training and concurrent evaluation share: each training rollout holds one until it ends, or under `permit_release: group` a group holds its size of them until it ends; `eval.max_concurrent_rollouts` (256 by default) caps evaluation's share of this pool |
 | `train.permit_release` | `rollout` | When permits come back: `rollout`, each as its rollout ends, so the next group starts on them; `group`, the default before 0.4.0, a group's all at once when its workflow returns ([Rollout permits](#rollout-permits)) |
 | `train.workflow_config.rollout_config.max_steps`, `.timeout`, `.stop_on_truncation` | none, none, `true` | Step budget per agent, time limit of each rollout's root agent in seconds (without one, a harness stops at its own limits: its spec's `timeout_s`, `environments[].harness_timeout_s`, or a Harbor task's `[agent] timeout_sec`, [Harness timeouts](sandboxes-and-harbor.md#harness-timeouts-and-crashes)), and whether a completion truncated at `max_completion_tokens` immediately terminates the rollout cleanly with reward 0 (`stop_on_truncation: true`) |
 | `train.workflow_config.rollout_isolation` | `inprocess` | `process` runs each rollout in its own killable worker process, which sees no GPU (its sandboxes get theirs from their provider) |
@@ -1484,8 +1484,9 @@ evaluate. The first evaluation is at step `every`. With `eval.at_start: true` th
 step 0, and the first update waits until that evaluation ends, so that the held-out curve starts at the base model, or
 at the weights `checkpoint.load_checkpoint_path` loads; with evaluation off, `eval.at_start` is ignored, with a
 warning. An evaluation runs beside training and is logged when it ends, at the step training has reached by then, with
-`eval/step`, the step it evaluated. `eval.max_concurrent_rollouts` (256 by default) counts its rollouts at once, beside
-training's.
+`eval/step`, the step it evaluated. `eval.max_concurrent_rollouts` (256 by default) caps how many evaluation rollouts
+run at once, and each evaluation group also draws permits from training's shared `train.max_concurrent_rollouts` pool so
+training and evaluation together never spike total in-flight rollouts past `train.max_concurrent_rollouts`.
 
 Its rollouts run as training's do: `eval.workflow_config` is laid over `train.workflow_config`.
 

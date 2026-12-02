@@ -14,6 +14,7 @@ import tinker
 
 from platoon.train.config_defs import PlatoonTinkerRLTrainerConfig, TrainEventTriggerConfig, event_interval
 from platoon.train.dataloader import PlatoonTinkerDataloader
+from platoon.train.dispatch.permits import PermitPool
 from platoon.train.policy.policy import Policy
 from platoon.train.policy.set import PolicySet
 from platoon.train.tinker.proxy import ModelInfo
@@ -54,6 +55,8 @@ class TrainLoopSharedState:
     start_step: int = 0
     start_step_evaluated: bool = False
     evaluations_path: str | None = None
+    # Shared training rollout PermitPool so concurrent eval rollouts draw from the same concurrency budget.
+    rollout_permits: PermitPool | None = None
 
     @property
     def train_step(self) -> int:
