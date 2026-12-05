@@ -967,6 +967,9 @@ class AgentSession:
     # Whether judges run (the rollout's ``judges``, inherited): False refuses this agent's ``judge`` calls and
     # ``judge``-role children with JudgesOffError, and turns off the verifiers of its children.
     judges: bool = True
+    # Token-exact multi-turn prefix cache: (base_text, sep, prev_tokens, render_kwargs) from the agent's last
+    # completed policy call, so minor assistant-turn whitespace differences do not break KV-cache/datum prefix merging.
+    prefix_cache: tuple[str, str, list[int], dict[str, Any]] | None = field(default=None, repr=False)
 
     @property
     def api_key(self) -> str:
@@ -1205,7 +1208,22 @@ class ModelGateway:
 
     # ------------------------------------------------------------------ render
 
-    def render(self, messages: list[Message], request: RenderRequest | None = None) -> ModelInput:
+    def _render_chat_template_kwargs(self, request: RenderRequest) -> dict[str, Any]:
+        render_kwargs: dict[str, Any] = {}
+        if request.render_kwargs:
+            unsupported = [k for k in request.render_kwargs if k not in self._build_prompt_params]
+            if unsupported:
+                logger.warning("Renderer %s ignores chat_template_kwargs %s", type(self.renderer).__name__, unsupported)
+            render_kwargs.update({k: v for k, v in request.render_kwargs.items() if k in self._build_prompt_params})
+        return render_kwargs
+
+    def render(
+        self,
+        messages: list[Message],
+        request: RenderRequest | None = None,
+        *,
+        prefix_cache: tuple[str, str, list[int], dict[str, Any]] | None = None,
+    ) -> ModelInput:
         """Messages (+ tools / chat-template kwargs) -> the prompt tokens.
 
         Renderers whose ``build_generation_prompt`` takes ``tools`` (platoon's chat-template renderer and its
@@ -1215,15 +1233,25 @@ class ModelGateway:
         are logged and ignored; the shared renderer is never mutated.
         """
         request = request or RenderRequest()
-        render_kwargs: dict[str, Any] = {}
-        if request.render_kwargs:
-            unsupported = [k for k in request.render_kwargs if k not in self._build_prompt_params]
-            if unsupported:
-                logger.warning("Renderer %s ignores chat_template_kwargs %s", type(self.renderer).__name__, unsupported)
-            render_kwargs.update({k: v for k, v in request.render_kwargs.items() if k in self._build_prompt_params})
+        render_kwargs = self._render_chat_template_kwargs(request)
         if "tools" in self._build_prompt_params:
             if request.tools:
                 render_kwargs["tools"] = request.tools
+            if (
+                prefix_cache is not None
+                and callable(getattr(self.renderer, "render_text", None))
+                and callable(getattr(self.renderer, "_encode", None))
+            ):
+                base_text, sep, prev_tokens, cached_render_kwargs = prefix_cache
+                full_text = self.renderer.render_text(messages, **render_kwargs)
+                if (
+                    dict(request.render_kwargs or {}) == cached_render_kwargs
+                    and full_text.startswith(base_text)
+                    and len(full_text) > len(base_text)
+                ):
+                    delta_tokens = self.renderer._encode(sep + full_text[len(base_text) :])
+                    return ModelInput.from_ints(prev_tokens + delta_tokens)
+                return ModelInput.from_ints(self.renderer._encode(full_text))
             return self.renderer.build_generation_prompt(messages, **render_kwargs)
         messages = to_cookbook_messages(messages)
         if request.tools:
@@ -1236,6 +1264,59 @@ class ModelGateway:
             )
             messages = list(prefix) + messages
         return self.renderer.build_generation_prompt(messages, **render_kwargs)
+
+    def _update_prefix_cache(self, agent: AgentSession, call: PreparedCall, response: ChatResponse) -> None:
+        """Record the exact prompt + sampled tokens of a completed ChatTemplateRenderer turn on ``agent``."""
+        if (
+            "tools" not in self._build_prompt_params
+            or not callable(getattr(self.renderer, "render_text", None))
+            or not callable(getattr(self.renderer, "_encode", None))
+            or not response.parse_success
+            or response.stop_reason != "stop"
+            or response.unparsed_tool_calls > 0
+            or not response.tokens
+        ):
+            agent.prefix_cache = None
+            return
+        stop_tokens = set(self.renderer.get_stop_sequences())
+        stop_token = response.tokens[-1]
+        if stop_token not in stop_tokens or any(tok in stop_tokens for tok in response.tokens[:-1]):
+            agent.prefix_cache = None
+            return
+        stop_text = str(self.tokenizer.decode([stop_token]))
+        if not stop_text:
+            agent.prefix_cache = None
+            return
+        render_kwargs = self._render_chat_template_kwargs(call.request.render)
+        if call.request.render.tools:
+            render_kwargs["tools"] = call.request.render.tools
+        try:
+            base_text = self.renderer.render_text(
+                [*call.request.messages, response.message()],
+                add_generation_prompt=False,
+                **render_kwargs,
+            )
+        except Exception:
+            agent.prefix_cache = None
+            return
+        if base_text.endswith(stop_text + "\n"):
+            sep = "\n"
+        elif base_text.endswith(stop_text):
+            sep = ""
+        else:
+            agent.prefix_cache = None
+            return
+        try:
+            prompt_tokens = list(call.prompt.to_ints())
+        except Exception:
+            agent.prefix_cache = None
+            return
+        agent.prefix_cache = (
+            base_text,
+            sep,
+            prompt_tokens + list(response.tokens),
+            dict(call.request.render.render_kwargs or {}),
+        )
 
     def fit_max_tokens(self, prompt: ModelInput, max_tokens: int) -> int:
         """Return the completion budget that fits the context window (AReaL parity).
@@ -1261,7 +1342,12 @@ class ModelGateway:
         return max_tokens
 
     def prepare(
-        self, request: ChatRequest, *, defaults: SamplingOverrides | None = None, kind: str = "policy"
+        self,
+        request: ChatRequest,
+        *,
+        defaults: SamplingOverrides | None = None,
+        kind: str = "policy",
+        prefix_cache: tuple[str, str, list[int], dict[str, Any]] | None = None,
     ) -> PreparedCall:
         """Render the request, fit its completion budget and resolve its sampling parameters: the request's own,
         then ``defaults`` (the calling agent's ``sampling_defaults``), then the gateway's; defaults with
@@ -1269,7 +1355,7 @@ class ModelGateway:
         ``AgentSession.sampling_kind`` of the call's) instead (:meth:`SamplingOverrides.for_call`)."""
         started_at = time.perf_counter()
         sampling = request.sampling if defaults is None else defaults.for_call(request.sampling, kind=kind)
-        prompt = self.render(request.messages, request.render)
+        prompt = self.render(request.messages, request.render, prefix_cache=prefix_cache)
         max_tokens = self.fit_max_tokens(
             prompt, self.max_tokens if sampling.max_tokens is None else sampling.max_tokens
         )
@@ -1439,7 +1525,12 @@ class ModelGateway:
             call = request
         else:
             try:
-                call = runtime.prepare(request, defaults=agent.sampling_defaults, kind=agent.sampling_kind(kind))
+                call = runtime.prepare(
+                    request,
+                    defaults=agent.sampling_defaults,
+                    kind=agent.sampling_kind(kind),
+                    prefix_cache=agent.prefix_cache if kind == "policy" else None,
+                )
             except ContextWindowExceededError:
                 agent.context_overflows += 1
                 raise
@@ -1463,6 +1554,8 @@ class ModelGateway:
             agent.call_tally.in_flight -= counted
         self._ensure_open(agent)
         agent.record(response, kind=kind)
+        if kind == "policy":
+            runtime._update_prefix_cache(agent, call, response)
         return response
 
     def budget_stop(self, agent: AgentSession) -> ChatResponse:
@@ -1635,6 +1728,7 @@ class ModelGateway:
         if agent.closed:
             return
         agent.closed = True
+        agent.prefix_cache = None
         self._agents.pop(agent.secret, None)
         self._agents_by_id.pop(agent.agent_id, None)
         self._closed_secrets[agent.secret] = None
