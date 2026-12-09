@@ -83,7 +83,7 @@ def _limit_starts(config: Any, train_workflow: Any, eval_workflow: Any | None) -
         largest = max(largest, size, *sizes.values())
     gate.announce(
         largest_group=largest,
-        rollouts_at_once=sum(getattr(config, phase).max_concurrent_rollouts for phase in phases),
+        rollouts_at_once=max(getattr(config, phase).max_concurrent_rollouts for phase in phases),
         gated=capabilities_of(train_workflow).takes_start_limit,
     )
 

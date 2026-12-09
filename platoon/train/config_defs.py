@@ -914,7 +914,10 @@ class EvalConfig(TrainEventTriggerConfig):
     # evaluation again only when no earlier start completed it. Ignored, with a warning, when ``every`` is 0.
     at_start: bool = False
     # Rollouts that run at once during an evaluation (None: 256). A group's rollouts start together, so as many whole
-    # groups of workflow_config.group_size run at once as it holds, and it must hold one.
+    # groups of workflow_config.group_size run at once as it holds, and it must hold one. During training, evaluation
+    # rollouts also draw from training's shared rollout permit pool (``train.max_concurrent_rollouts``), so training and
+    # evaluation together never exceed ``train.max_concurrent_rollouts`` while evaluation itself stays capped at
+    # ``eval.max_concurrent_rollouts``.
     max_concurrent_rollouts: int | None = None
     # How evaluation rollouts run. A training config that loads lays the section over ``train.workflow_config``: the
     # keys it leaves out keep training's rollout settings (``rollout_config``, whose ``inference_params`` merge key by

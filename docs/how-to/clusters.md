@@ -26,8 +26,9 @@ jobs, and that continues across walltime limits by chaining jobs.
 
 The client needs no GPU. It renders prompts, runs the rollouts (each rollout serves a model gateway on loopback and
 runs its harness), builds the training data and calls the training service. Size its job for concurrency: CPU
-cores and memory for `train.max_concurrent_rollouts` rollouts at once (`batch_size × group_size` by default), and
-`eval.max_concurrent_rollouts` more while an evaluation runs beside training, plus their sandboxes. Environments that
+cores and memory for `train.max_concurrent_rollouts` rollouts at once (`batch_size × group_size` by default), plus
+their sandboxes — concurrent evaluation rollouts share this same permit pool (capped individually by
+`eval.max_concurrent_rollouts`) so they do not add extra concurrency on top of training. Environments that
 run in process (`python://...`) and Harbor sandboxes run on the client's node; environment servers
 (`ors+http://...`) move the environment's work to other nodes.
 

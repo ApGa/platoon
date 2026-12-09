@@ -3,7 +3,7 @@
  "starts": [
   {
    "eval": {
-    "steps": [0, 3, 4],
+    "steps": [0, 4, 4],
     "values": {
      "eval": {
       "num_tasks": 3,
@@ -304,9 +304,9 @@
       "cpu_saturation": "timing",
       "groups_in_flight_max": 2.0,
       "groups_in_flight_mean": "timing",
-      "permits_held_mean": [3.9899737675332014, 4.940515499170835, 5.164324686975121, 5.1374202527717046],
+      "permits_held_mean": [5.130520354735851, 4.940515499170835, 7.398127365422113, 6.582289424421351],
       "rollouts_in_flight_configured": 8.0,
-      "rollouts_in_flight_max": 8.0,
+      "rollouts_in_flight_max": [8.0, 8.0, 8.0, 7.0],
       "rollouts_in_flight_mean": "timing",
       "rss_bytes": "timing",
       "threads": "timing",
@@ -449,8 +449,8 @@
      "train/dispatch/blocked_share": {
       "horizon": [1.0, 1.0, 1.0, 0.0],
       "labels": 0.0,
-      "permits": 0.0,
-      "plan": [0.0, 0.0, 0.0, 1.0],
+      "permits": [0.0, 0.0, 0.0, 0.04113728643239308],
+      "plan": [0.0, 0.0, 0.0, 0.9588627135676069],
       "sampler": 0.0
      },
      "train/optim": {

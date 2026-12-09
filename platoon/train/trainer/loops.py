@@ -56,6 +56,7 @@ async def _train_loop(
     # horizon, the rollout permits and the label limits allow (platoon.train.dispatch.dispatcher).
     settled_queue = asyncio.Queue[SettledGroup]()
     dispatcher = trainer._dispatch(task_group, shared_state, settled_queue)
+    shared_state.rollout_permits = getattr(getattr(dispatcher, "_rows", None), "permits", None)
 
     # Publish the initial sampling-client binding before any group can
     # start, then declare the concurrency ceiling the metrics compare
