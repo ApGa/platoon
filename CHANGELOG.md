@@ -2,11 +2,17 @@
 
 What each release of platoon changes. Platoon's version is below 1.0: a minor release (0.3.0) may change the Python
 API, the config format or the command line, and a patch release (0.2.1) only fixes bugs. To stay on one minor
-release, require a range such as `platoon[tinker,ors]>=0.6,<0.7`.
+release, require a range such as `platoon[tinker,ors]>=0.7,<0.8`.
 
-## 0.7.0 (unreleased)
+## 0.7.0 (2026-12-09)
 
 ### New features
+
+- **Concurrent evaluation shares training's rollout `PermitPool`.** During `platoon train`, `eval_worker` now reserves
+  permits from evaluation's own `PermitPool` (`eval.max_concurrent_rollouts`) and then from training's shared
+  `PermitPool` (`train.max_concurrent_rollouts`, exposed on `SharedState.rollout_permits`), preventing concurrent
+  evaluation from spiking total in-flight rollouts above `train.max_concurrent_rollouts` while still capping
+  evaluation's share at `eval.max_concurrent_rollouts`.
 
 - **In-environment `platoon-harness` team sessions (`platoon-harness>=0.2,<0.3`, RFC 0082 & RFC 0083).** Upgraded the
   `platoon-harness` extra to `>=0.2,<0.3` and added `harness_options.toolchain` (plus optional `memory_mb`) on
@@ -251,6 +257,28 @@ release, require a range such as `platoon[tinker,ors]>=0.6,<0.7`.
   refused judge and no longer stops an evaluation with exit 78, as for the harness's `judge` calls. A harness on the
   rollout host still mints judge agents, and a program's judge (`EpisodeContext.judge_endpoint`) is unaffected: a
   harness that needs a judge runs on the rollout host, or its program opens the judge.
+
+### Install and upgrade
+
+```bash
+pip install -U 'platoon[tinker,ors]>=0.7,<0.8'
+# with the TextCraft extension, name it too:
+pip install -U 'platoon[tinker,ors]>=0.7,<0.8' 'platoon-textcraft[platoon]'
+# with platoon-harness, for teams of agents:
+pip install -U 'platoon[tinker,ors,platoon-harness]>=0.7,<0.8'
+```
+
+- **To upgrade a project that pins one minor release**, move its range to 0.7, such as `platoon[tinker,ors]>=0.7,<0.8`.
+  Platoon 0.7 refuses the components of an installed extension whose requirement on platoon excludes it, such as
+  `platoon>=0.6,<0.7`, with an error that names both versions, until a release of the extension admits 0.7;
+  meanwhile, `PLATOON_IGNORE_EXTENSION_REQUIREMENTS=1` loads them anyway
+  ([Compatibility and provenance](docs/extending/index.md#compatibility-and-provenance)).
+- **The `platoon-harness` extra now requires `platoon-harness>=0.2,<0.3`**, enabling in-environment team sessions
+  inside task sandboxes (RFC 0082 & RFC 0083). Upgrade `platoon-harness` alongside `platoon`.
+- **The TextCraft extension's release for platoon 0.7 is `platoon-textcraft` 0.6.0**, whose `platoon` extra requires
+  `platoon[ors]>=0.7,<0.8`. The release for platoon 0.6 stays 0.5.0: there, keep the extension within 0.5
+  (`platoon-textcraft>=0.5,<0.6`). Upgrade the two together, as above
+  ([The TextCraft extension](docs/getting-started/install.md#the-textcraft-extension)).
 
 ## 0.6.1 (2026-11-28)
 
