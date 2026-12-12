@@ -3,8 +3,9 @@
 # openhands-sdk adapter (terminal, file_editor, task_tracker, plus the SDK's finish and think); it runs without
 # skills or delegation and stops at {max_steps} model calls. Its options (`platoon harness show openhands`) choose
 # the rest; the defaults are its training settings: reasoning replay, so each prompt extends the last, a one-hour
-# request timeout, no retries and no condenser (condenser_max_tokens condenses before a prompt passes a token count,
-# as the gateway counts it). An evaluation that should score as Harbor's adapter does sets reasoning_replay false,
+# request timeout, no retries, no condenser (condenser_max_tokens condenses before a prompt passes a token count,
+# as the gateway counts it) and the policy renderer's own reasoning effort (reasoning_effort sends one with each call,
+# which an episode program may set per rollout). An evaluation that should score as Harbor's adapter does sets reasoning_replay false,
 # request_timeout_s 300 and num_retries 5, and a max_steps of 500 (eval_overrides in a training config). Options
 # change how the agent runs, never what is installed, so one toolchain serves every setting. Build it once per site:
 #
@@ -13,7 +14,7 @@
 # The version is the SDK's; a change to the runner alone bumps a .postN suffix, and so does an option whose new
 # default changes the launch.
 name = "openhands"
-version = "1.54.0.post2"  # .post2: gateway token counts are required unless estimates are explicitly allowed
+version = "1.54.0.post3"  # .post3: require gateway token counts unless estimates are explicitly allowed
 dialect = "openai_chat"
 timeout_s = 3600
 max_steps = 30  # used when the run sets no step budget; the run's max_steps wins
@@ -56,6 +57,11 @@ default = 0
 min = 0
 description = "Condense when a prompt would pass this many tokens, as the gateway counts them (0: none); above 0 runs llm_summarizing"
 
+[options.reasoning_effort]
+type = "str"
+default = "default"
+description = "Sent with each model call as chat_template_kwargs.reasoning_effort, for a chat-template renderer to give the model's template (low, high, ...: what the template takes); default sends none"
+
 [options.allow_token_count_estimate]
 type = "bool"
 default = false
@@ -75,6 +81,7 @@ argv = [
     "--num-retries", "{options.num_retries}",
     "--condenser", "{options.condenser}",
     "--condenser-max-tokens", "{options.condenser_max_tokens}",
+    "--reasoning-effort", "{options.reasoning_effort}",
     "--allow-token-count-estimate", "{options.allow_token_count_estimate}",
 ]
 files = { "instruction.md" = "{instruction}" }

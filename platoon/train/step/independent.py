@@ -35,6 +35,7 @@ from typing import TYPE_CHECKING, Any
 
 from platoon.train import entry_settings
 from platoon.train.checkpoints.saving import _feeding
+from platoon.train.credit.runtime import steps_log_by_role
 from platoon.train.dispatch.permits import _rollouts_at_once
 from platoon.train.dispatch.settled import SettledGroup
 from platoon.train.dispatch.shares import PLAN_END, Share
@@ -83,7 +84,8 @@ async def train_policies(
     run, source = trainer._run, trainer._rollouts
     assert run is not None and source is not None and source.ledger is not None  # the run opened its draws
     # The groups settle into the share ledger, in place of the result queue a lockstep step dequeues from.
-    trainer._dispatch(task_group, shared_state, asyncio.Queue())
+    dispatcher = trainer._dispatch(task_group, shared_state, asyncio.Queue())
+    shared_state.rollout_permits = getattr(getattr(dispatcher, "_rows", None), "permits", None)
     loops._publish_first_bindings(shared_state, train_workflow)
     budget = trainer.config.train.max_concurrent_rollouts
     client_monitor("train").set_configured_concurrency(
@@ -198,6 +200,7 @@ class PolicyLoop:
             lanes=(self._lane(state, settings),),
             clock=self.clock,
             run=run,
+            role_metrics=steps_log_by_role(workflow),
         )
 
     def _lane(self, state: "TrainLoopSharedState", settings: Any) -> PolicyLane:

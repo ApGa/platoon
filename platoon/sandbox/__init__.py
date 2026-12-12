@@ -1,7 +1,7 @@
-"""Task sandboxes: the provider interface and the built-in process, docker, singularity and enroot providers.
+"""Task sandboxes: the provider interface and the built-in process, docker, singularity, enroot and gvisor providers.
 
-The singularity and enroot providers adapt the ``hpc-sandbox`` package (the ``hpc`` extra), imported when one is
-built.  :mod:`platoon.sandbox.routes` says how a sandbox reaches a service on the host (``SandboxSpec.upstreams``
+The singularity, enroot and gvisor providers adapt the ``hpc-sandbox`` package (the ``hpc`` extra), imported when one
+is built.  :mod:`platoon.sandbox.routes` says how a sandbox reaches a service on the host (``SandboxSpec.upstreams``
 and ``Sandbox.routes``), :mod:`platoon.sandbox.cleanup` how the sandboxes a process leaves behind are reaped, and
 :mod:`platoon.sandbox.stacks` how a provider with the ``stacks`` capability runs a task's services together.
 """
@@ -27,6 +27,8 @@ from platoon.sandbox.base import (
     SupportsReap,
     cwd_error,
 )
+from platoon.sandbox.egress import EgressEvent, EgressProxy, EnvOverlaySandbox, proxy_env
+from platoon.sandbox.network import NetworkMode, NetworkPolicy, NetworkPolicyOverride
 from platoon.sandbox.stacks import (
     EXTERNALS,
     STACKS,
@@ -46,6 +48,7 @@ _BUILTIN_PROVIDERS = {
     "docker": "platoon.sandbox.docker:DockerProvider",
     "singularity": "platoon.sandbox.singularity:SingularityProvider",
     "enroot": "platoon.sandbox.enroot:EnrootProvider",
+    "gvisor": "platoon.sandbox.gvisor:GvisorProvider",
 }
 
 
@@ -160,11 +163,12 @@ def externals_refusal(provider: str | SandboxProvider) -> str | None:
     )
 
 
-def privilege_refusal(provider: str | SandboxProvider) -> str | None:
-    """Why ``provider`` (a name, or a built provider) would not give a stack's services the privileges a Harbor task
-    fetched with ``refuse: {privileges: false}`` may ask for: a privileged container, or a capability that a rootless
-    service does not hold over the stack (``NET_ADMIN``, ...); None when it declares the ``privileged`` capability
-    (``docker``).  Read from the class without building it; a provider that does not import grants none."""
+def privilege_refusal(provider: str | SandboxProvider, options: Mapping[str, Any] | None = None) -> str | None:
+    """Why ``provider`` (a name with its ``options``, or a built provider) would not give a stack's services the
+    privileges a Harbor task fetched with ``refuse: {privileges: false}`` may ask for: a privileged container, or a
+    capability that a rootless service does not hold over the stack (``NET_ADMIN``, ...); None when it declares the
+    ``privileged`` capability (``docker``, or ``singularity``/``enroot`` with ``gvisor`` configured).  Read from the
+    class without building it; a provider that does not import grants none."""
 
     if isinstance(provider, str):
         try:
@@ -172,6 +176,9 @@ def privilege_refusal(provider: str | SandboxProvider) -> str | None:
         except (ImportError, AttributeError, ValueError):
             return f"the {provider!r} sandbox provider does not import"
         name, capabilities = provider, getattr(kind, "capabilities", None)
+        refusal = getattr(kind, "privilege_refusal", None)
+        if callable(refusal):
+            return refusal(dict(options or {}))
     else:
         name, capabilities = provider.name, provider.capabilities
     if isinstance(capabilities, frozenset | set) and "privileged" in capabilities:
@@ -236,9 +243,15 @@ __all__ = [
     "Dependency",
     "DownloadReport",
     "DroppedLink",
+    "EgressEvent",
+    "EgressProxy",
+    "EnvOverlaySandbox",
     "ExecResult",
     "Healthcheck",
     "Mount",
+    "NetworkMode",
+    "NetworkPolicy",
+    "NetworkPolicyOverride",
     "Sandbox",
     "SandboxProvider",
     "SandboxSnapshot",
@@ -260,6 +273,7 @@ __all__ = [
     "privilege_refusal",
     "provider_class",
     "provider_unavailable",
+    "proxy_env",
     "root_refusal",
     "rootfs_layout_refusal",
     "stack_refusal",

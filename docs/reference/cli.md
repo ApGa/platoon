@@ -59,6 +59,7 @@ Build and train systems of agents.
 - [`eval`](#platoon-eval)
 - [`prepare`](#platoon-prepare)
 - [`rollout`](#platoon-rollout)
+- [`worker-daemon`](#platoon-worker-daemon)
 - [`viz`](#platoon-viz)
 
 **Commands**:
@@ -77,6 +78,7 @@ Build and train systems of agents.
 * [`toolchain`](#platoon-toolchain): Build the toolchains that CLI harnesses run from inside task sandboxes.
 * [`train`](#platoon-train): Train with Tinker on the environments a config selects.
 * [`viz`](#platoon-viz): Open the trajectory viewer: tail, replay or show-dump event files (`platoon viz --help` lists them).
+* [`worker-daemon`](#platoon-worker-daemon): Run a per-node rollout worker daemon for multi-node training (``PLATOON_WORKER_NODES``).
 
 ### platoon config
 
@@ -190,7 +192,7 @@ List the episode programs an environment's `program:` can name, with the distrib
 platoon program show NAME
 ```
 
-Show one episode program: its reference, source, distribution and docstring.
+Show one episode program: its reference, source, distribution, root role (when it declares one), its options (each option's type, default, allowed values or range and description, which an environments entry sets in program_options), its load-time check (when it declares one) and docstring.
 
 **Arguments**:
 
@@ -633,7 +635,8 @@ platoon prepare [OPTIONS] CONFIG [ARGS...]
 Make, once per site, what a config's runs need and never make themselves: each Harbor dataset fetched into its lock, the images its tasks build from Dockerfiles, its harnesses' toolchains and the policy's tokenizer.
 
 CONFIG is a training or evaluation config, or a file of environments that they extend; only its environments are
-read, and checked as a run checks them.  The datasets go into the Harbor cache (harbor in the site profile's
+read, and checked as a run checks them, but for the programs' load-time checks, which read the run's settings and
+which the run itself runs.  The datasets go into the Harbor cache (harbor in the site profile's
 cache, else ~/.cache/platoon/harbor), the images into each entry's image map (`images/<provider>.json` in that
 cache), built with its sandbox provider's builder, and the toolchains under the toolchain root (toolchains in the
 site profile's cache).  The site profile it uses is named on stderr first, and a provider from it that this node
@@ -689,6 +692,21 @@ platoon prepare command that makes them (the rollout never fetches), which --pre
     loads the tokenizer of the model and renderer the rollout samples (--model, --renderer). Use it on a laptop
     or a single node. On a cluster, prepare once on a CPU node instead: in a GPU job, this spends GPU time
     building. *[default: False]*
+
+### platoon worker-daemon
+
+```console
+platoon worker-daemon [OPTIONS]
+```
+
+Run a per-node rollout worker daemon for multi-node training (``PLATOON_WORKER_NODES``).
+
+**Parameters**:
+
+* `--host STR`: *[default: 0.0.0.0]*
+* `--port INT`: *[default: 19100]*
+* `--slots INT`:
+* `--token STR`:
 
 ### platoon viz
 

@@ -28,6 +28,7 @@ ignore cancellation, or run in threads of their own, from calling on.
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import inspect
 import json
 import logging
@@ -50,7 +51,7 @@ from tinker_cookbook.completers import TokensWithLogprobs
 from tinker_cookbook.renderers import Message, Renderer, ToolCall
 from tinker_cookbook.tokenizer_utils import Tokenizer
 
-from platoon.harness.agent import CALL_KINDS, ToolAccess
+from platoon.harness.agent import CALL_KINDS, ROOT_ROLE, Budget, ToolAccess
 from platoon.utils.judges import JUDGE_ROLE, JUDGES_REFUSED_MISC_KEY
 from platoon.utils.role_tools import Allowlist, allowlists_of
 
@@ -72,8 +73,12 @@ MessageRole = Literal["assistant", "user", "system", "tool", "function"]
 MIN_CONTEXT_HEADROOM_TOKENS = 1
 
 # Render kwargs a request may forward from its ``chat_template_kwargs`` (top level, or inside
-# ``extra_body``) into ``renderer.build_generation_prompt``.
+# ``extra_body``) into ``renderer.build_generation_prompt``: switches, read as booleans ...
 CHAT_TEMPLATE_RENDER_KWARGS = ("enable_thinking", "preserve_thinking")
+# ... and settings, read as strings: ``reasoning_effort``, which a chat template such as gpt-oss's or Qwen3.8's reads,
+# so a program can sample each rollout of one policy at an effort of its own (``chat_template_kwargs`` only: a
+# top-level ``reasoning_effort``, which clients send unasked, still means only ``"none"``).
+CHAT_TEMPLATE_RENDER_STR_KWARGS = ("reasoning_effort",)
 
 # ``sample_async`` round trips slower than this are logged.
 SLOW_SAMPLE_SECONDS = 30.0
@@ -98,8 +103,13 @@ BUDGET_STOP_MESSAGE = (
     "Stop here; the task is graded as it stands."
 )
 MAX_BUDGET_STOPS = 8
+# The prefix of a budget stop's call id, which a harness reports as any reply's: no recorded call has it, so a client
+# that reads the id knows the call was answered with the budget stop and nothing was sampled.
+BUDGET_STOP_PREFIX = "platoon-budget-"
 # ``AgentSession.misc`` key (and so trajectory misc key) of an agent's gateway step budget.
 BUDGET_MISC_KEY = "budget"
+# ``AgentSession.misc`` key (and so trajectory misc key) when ``stop_on_truncation`` ended the agent.
+TRUNCATION_STOP_MISC_KEY = "truncation_stop"
 # Agents one rollout may mint over HTTP (``POST /v1/platoon/agents``): model code in a sandbox can read an agent key,
 # so minting is capped.  ``PLATOON_MAX_MINTED_AGENTS`` sets another default for a process.
 DEFAULT_MAX_MINTED_AGENTS = 64
@@ -108,16 +118,29 @@ MAX_MINTED_AGENTS_ENV = "PLATOON_MAX_MINTED_AGENTS"
 _MESSAGE_ROLES: tuple[MessageRole, ...] = ("assistant", "user", "system", "tool", "function")
 
 
+def tinker_uses_legacy_sample_response() -> bool:
+    """Whether the installed ``tinker`` SDK uses Pydantic JSON ``SampleResponse`` (0.16.x) without protobuf.
+
+    Newer Tinker SDKs (>=0.36 / 0.40+) decode ``SampleResponse`` via protobuf and dispatch on exact class identity
+    (``model_cls is SampleResponse``), and in 0.40+ ``SampleResponse`` is a dataclass rather than a Pydantic model.
+    On those SDKs, clean R3 resolves routing server-side by ``(tenant, tokens)`` without patching ``SampleResponse``.
+    """
+    base_response = tinker.types.sample_response.SampleResponse
+    return hasattr(base_response, "model_config") and importlib.util.find_spec("tinker.proto") is None
+
+
 def patch_tinker_sample_response_extra_allow() -> None:
-    """Rebind ``tinker.types.SampleResponse``/``SampledSequence`` to ``extra="allow"`` subclasses.
+    """Rebind ``tinker.types.SampleResponse``/``SampledSequence`` to ``extra="allow"`` subclasses on legacy SDKs.
 
     tinker 0.16.1 response models use ``extra="ignore"`` (``tinker/_models.py``), which drops the per-sequence
-    ``routing_id`` that a server with rollout routing replay (R3) sends.  ``SamplingClient._sample_async_impl``
-    resolves ``types.SampleResponse`` at call time, so rebinding the module attributes before any sampling client
-    exists is enough: ``getattr(seq, "routing_id", None)`` then works on every sampled sequence.
-    Idempotent.  Subprocess sampling (``TINKER_SUBPROCESS_SAMPLING``) would run the sidecar without this
-    patch, so it must be unset.
+    ``routing_id`` that a legacy JSON R3 server sends.  ``SamplingClient._sample_async_impl`` resolves
+    ``types.SampleResponse`` at call time, so rebinding the module attributes before any sampling client exists is
+    enough: ``getattr(seq, "routing_id", None)`` then works on every sampled sequence.  Idempotent.  On protobuf
+    Tinker SDKs (>=0.36 / 0.40+), this is a no-op so ``tinker.proto.response_conv`` keeps matching ``SampleResponse``
+    by class identity and clean R3 uses server-side token lookup.
     """
+    if not tinker_uses_legacy_sample_response():
+        return
     subprocess_sampling = os.environ.get("TINKER_SUBPROCESS_SAMPLING", "").strip().lower()
     assert subprocess_sampling in ("", "0", "false", "no"), (
         "TINKER_SUBPROCESS_SAMPLING must be unset: the sampling sidecar would not carry the extra='allow' "
@@ -267,10 +290,16 @@ class AgentLimitError(GatewayError, ValueError):
     its step budget was spent.  Transports answer it as an invalid request (HTTP 400)."""
 
 
+class TruncationStopError(AgentLimitError):
+    """A policy call stopped because the agent hit its completion token limit (``stop_reason == "length"``) under
+    ``stop_on_truncation``.  Transports answer it as an invalid request (HTTP 400) without counting a gateway error."""
+
+
 class CallKindRefusedError(GatewayError, ValueError):
     """A call of a kind its agent may not make (``AgentSession.check_kind``): a ``judge`` call of an agent whose key
     code the policy runs can read (``AgentSession.policy_only``), or an ``aux`` call of such an agent while a call cap
-    counts its ``policy`` calls.  The HTTP server answers it as a permission error (403)."""
+    counts its ``policy`` calls.  Also a ``judge``-role agent that such an agent mints (``ModelGateway.mint_subagent``),
+    whose calls would be judge calls in all but name.  The HTTP server answers it as a permission error (403)."""
 
 
 # --------------------------------------------------------------------------- request side
@@ -393,18 +422,43 @@ def to_cookbook_tool_specs(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return specs
 
 
+def _is_parse_success(result: Any) -> bool:
+    """Whether ``Renderer.parse_response`` reported a clean termination.
+
+    tinker-cookbook <0.4 returns a ``bool``; >=0.4 returns ``ParseTermination`` (a ``StrEnum`` whose ``MALFORMED``
+    member is a non-empty string and therefore truthy under ``bool(...)``).
+    """
+    if hasattr(result, "is_clean"):
+        return bool(result.is_clean)
+    return bool(result)
+
+
 def to_cookbook_messages(messages: Sequence[Mapping[str, Any]]) -> list[Message]:
     """OpenAI-shaped messages -> the shape tinker_cookbook renderers index directly.
 
     Cookbook renderers concatenate ``message["content"]``, read tool calls as ``tool_call.function.name``
-    attributes, and render a ``tool_calls`` key even when it is empty.  So ``None`` content becomes ``""``,
-    tool-call dicts become cookbook ``ToolCall`` objects, and an empty ``tool_calls`` is dropped.
+    attributes, read assistant reasoning from ``{"type": "thinking", "thinking": ...}`` content parts, and render
+    a ``tool_calls`` key even when it is empty.  So ``None`` content becomes ``""``, assistant ``reasoning_content``
+    is folded into a leading thinking part (when not already present), tool-call dicts become cookbook ``ToolCall``
+    objects, and an empty ``tool_calls`` is dropped.
     """
     converted: list[Message] = []
     for message in messages:
         normalized = dict(message)
         if normalized.get("content") is None:
             normalized["content"] = ""
+        reasoning = normalized.pop("reasoning_content", None)
+        if normalized.get("role") == "assistant" and isinstance(reasoning, str) and reasoning:
+            content = normalized["content"]
+            if isinstance(content, list):
+                has_thinking = any(isinstance(part, Mapping) and part.get("type") == "thinking" for part in content)
+                if not has_thinking:
+                    normalized["content"] = [{"type": "thinking", "thinking": reasoning}, *content]
+            else:
+                parts: list[dict[str, Any]] = [{"type": "thinking", "thinking": reasoning}]
+                if content:
+                    parts.append({"type": "text", "text": str(content)})
+                normalized["content"] = parts
         tool_calls = normalized.pop("tool_calls", None)
         if tool_calls:
             normalized["tool_calls"] = [_to_cookbook_tool_call(tool_call) for tool_call in tool_calls]
@@ -492,7 +546,7 @@ class RenderRequest:
     kwargs."""
 
     tools: list[dict[str, Any]] | None = None
-    render_kwargs: dict[str, bool] | None = None
+    render_kwargs: dict[str, bool | str] | None = None
 
     @classmethod
     def from_params(cls, params: Mapping[str, Any]) -> RenderRequest:
@@ -502,18 +556,28 @@ class RenderRequest:
         become the plain functions a policy is shown (:func:`chat_tools`), the same for every renderer and for a
         hosted model; a tool no model can call is refused.  Clients that keep ``extra_body`` as its own key and those
         that merge it into the body (the OpenAI SDK) are both read, and a top-level ``chat_template_kwargs`` overrides
-        the one in ``extra_body``.  Only ``reasoning_effort == "none"`` is honoured, as ``enable_thinking=False``.  A
-        ``tool_choice`` other than ``auto`` and ``none`` is refused (:func:`check_tool_choice`); those two are
-        accepted and not used.
+        the one in ``extra_body``.  From ``chat_template_kwargs``, ``enable_thinking`` and ``preserve_thinking`` are
+        read as booleans and ``reasoning_effort`` as a string (any other type is refused, as a ValueError); a renderer
+        whose ``build_generation_prompt`` does not take one ignores it, and the gateway logs that.  A top-level
+        ``reasoning_effort``, which clients send unasked, is honoured only as ``"none"``, which means
+        ``enable_thinking=False``.  A ``tool_choice`` other than ``auto`` and ``none`` is refused
+        (:func:`check_tool_choice`); those two are accepted and not used.
         """
         tools = chat_tools(params.get("tools"))
         check_tool_choice(params.get("tool_choice"))
         template_kwargs = chat_template_kwargs(params)
-        render_kwargs: dict[str, bool] = {
+        render_kwargs: dict[str, bool | str] = {
             key: bool(template_kwargs[key])
             for key in CHAT_TEMPLATE_RENDER_KWARGS
             if template_kwargs.get(key) is not None
         }
+        for key in CHAT_TEMPLATE_RENDER_STR_KWARGS:
+            value = template_kwargs.get(key)
+            if value is None:
+                continue
+            if not isinstance(value, str) or not value:
+                raise ValueError(f"Invalid chat_template_kwargs.{key}: {value!r} is not a non-empty string")
+            render_kwargs[key] = value
         if params.get("reasoning_effort", _extra_body(params).get("reasoning_effort")) == "none":
             render_kwargs["enable_thinking"] = False
         return cls(tools=tools, render_kwargs=render_kwargs or None)
@@ -877,7 +941,8 @@ class CallTimeline(Protocol):
 
 @dataclass(eq=False)
 class CallTally:
-    """The ``policy`` calls charged to one call cap (``AgentSession.call_cap``): those recorded and those sampling.
+    """The ``policy`` calls charged to one call cap (``AgentSession.call_cap``): those recorded, those sampling, and
+    those answered with the budget stop.
 
     An agent shares its tally with every agent minted under it over HTTP (:meth:`ModelGateway.mint_subagent`), so
     its cap bounds the calls of the whole minted tree, however many agents the tree has.
@@ -885,6 +950,7 @@ class CallTally:
 
     recorded: int = 0
     in_flight: int = 0
+    stops: int = 0
 
 
 @dataclass(eq=False)
@@ -905,9 +971,10 @@ class AgentSession:
     secret: str = field(repr=False)
     interactions: dict[str, TinkerLLMInteraction] = field(repr=False)
     parent_agent_id: str | None = None
-    role: str = "policy"
+    # A root's: its environment entry's root role, ROOT_ROLE without one; a child's: the role it was opened with.
+    role: str = ROOT_ROLE
     # The policy the agent samples for its whole life, in a gateway that serves several (ModelGateway.serve_policies):
-    # its role's; None in a gateway that serves one.
+    # its role's (the default for a root of ROOT_ROLE); None in a gateway that serves one.
     policy: str | None = None
     goal: str | None = None
     fork_step: int = 0
@@ -940,13 +1007,19 @@ class AgentSession:
     # The policy calls charged to ``call_cap``: this agent's and those of every agent minted under it, recorded and in
     # flight.  ``policy_calls`` and ``policy_calls_in_flight`` stay this agent's own.
     call_tally: CallTally = field(default_factory=CallTally, repr=False)
+    # The step budget of an agent whose function harness has the gateway enforce it
+    # (``@pt.harness(budget_enforcement="gateway")``): its ``ctx.budget``, which counts its own policy calls and those
+    # of the children it spawned, and reserves their budgets; once it has no step left for a call, as past
+    # ``call_cap``, policy calls get the budget stop.  None otherwise; agents it mints over HTTP are held to its
+    # ``call_cap`` alone, and their calls count toward that cap, not toward this budget.
+    budget: Budget | None = field(default=None, repr=False)
     budget_stops: int = 0  # policy calls answered with the budget stop instead of a sample
     policy_calls_in_flight: int = field(default=0, repr=False)
     # Whether code the policy runs can read the agent's key: set for a harness in a task sandbox.  Its ``judge`` calls,
-    # which never train, are refused, and so are its ``aux`` calls while a call cap counts its ``policy`` calls
-    # (``call_cap``), since the cap does not count them (CallKindRefusedError, HTTP 403; nothing is sampled for them).
-    # Its other ``aux`` calls sample as its ``policy`` calls do (``sampling_kind``).  Agents it mints over HTTP inherit
-    # it.
+    # which never train, are refused, and so are the ``judge``-role agents it mints over HTTP, whose calls never train
+    # either, and its ``aux`` calls while a call cap counts its ``policy`` calls (``call_cap``), since the cap does not
+    # count them (CallKindRefusedError, HTTP 403; nothing is sampled or minted for them).  Its other ``aux`` calls
+    # sample as its ``policy`` calls do (``sampling_kind``).  Agents it mints over HTTP inherit it.
     policy_only: bool = False
     misc: dict[str, Any] = field(default_factory=dict, repr=False)  # -> trajectory misc
     step_misc: dict[str, dict[str, Any]] = field(default_factory=dict, repr=False)  # call_id -> step misc
@@ -956,6 +1029,19 @@ class AgentSession:
     # Whether judges run (the rollout's ``judges``, inherited): False refuses this agent's ``judge`` calls and
     # ``judge``-role children with JudgesOffError, and turns off the verifiers of its children.
     judges: bool = True
+    # Whether a policy completion with ``stop_reason == "length"`` immediately stops this agent (sets
+    # ``truncation_stopped``, fires ``stop_event``, refuses further policy calls, and scores 0 without grading).
+    stop_on_truncation: bool = False
+    truncation_stopped: bool = False
+    stop_event: asyncio.Event | None = field(default=None, repr=False)
+
+    def ensure_stop_event(self) -> asyncio.Event:
+        """Return an ``asyncio.Event`` that is set as soon as this agent is stopped early (e.g. on truncation)."""
+        if self.stop_event is None:
+            self.stop_event = asyncio.Event()
+        if self.truncation_stopped:
+            self.stop_event.set()
+        return self.stop_event
 
     @property
     def api_key(self) -> str:
@@ -968,14 +1054,19 @@ class AgentSession:
 
     @property
     def budget_exhausted(self) -> bool:
-        """Whether the gateway answered a call of this agent with the budget stop."""
-        return self.budget_stops > 0
+        """Whether the gateway answered a call charged to this agent's call cap with the budget stop, by any agent that
+        shares the cap (:attr:`call_tally`): this agent, an agent minted under it, or, for a minted agent, the agent
+        it was minted under and the others minted under that one."""
+        return self.call_tally.stops > 0
 
     def over_call_cap(self) -> bool:
-        """Whether the next ``policy`` call would pass :attr:`call_cap`: the calls charged to it (:attr:`call_tally`,
-        recorded plus in flight, of this agent and the agents minted under it) have reached it."""
+        """Whether the next ``policy`` call would pass the gateway step budget: the calls charged to :attr:`call_cap`
+        (:attr:`call_tally`, recorded plus in flight, of this agent and the agents minted under it) have reached it, or
+        :attr:`budget` has no step left once this agent's calls in flight take theirs."""
         tally = self.call_tally
-        return self.call_cap is not None and tally.recorded + tally.in_flight >= self.call_cap
+        if self.call_cap is not None and tally.recorded + tally.in_flight >= self.call_cap:
+            return True
+        return self.budget is not None and self.budget.remaining() - self.policy_calls_in_flight <= 0
 
     def check_kind(self, kind: str) -> None:
         """Raise :class:`CallKindRefusedError` for a call of ``kind`` this agent may not make.  An agent with
@@ -1021,6 +1112,11 @@ class AgentSession:
         if kind == "policy":
             self.policy_calls += 1
             self.call_tally.recorded += 1
+            if self.stop_on_truncation and response.stop_reason == "length":
+                self.truncation_stopped = True
+                self.misc[TRUNCATION_STOP_MISC_KEY] = {"stopped": True, "call_id": response.call_id}
+                if self.stop_event is not None:
+                    self.stop_event.set()
         timing = response.timing
         if self.timeline is not None and timing is not None:
             self.timeline.record(
@@ -1153,10 +1249,12 @@ class ModelGateway:
     # ------------------------------------------------------------------ policies
 
     def serve_policies(self, policy: str, *, runtimes: Mapping[str, ModelGateway], roles: Mapping[str, str]) -> None:
-        """Serve several policies: this gateway samples ``policy``, the agents' default, which every root agent and
-        every agent of a role ``roles`` leaves out samples; each other policy is sampled by its own gateway
-        (``runtimes``, by policy id), which renders, samples and parses the calls of the agents whose role ``roles``
-        binds to it.  The agents stay this gateway's: it opens, authenticates and records them all."""
+        """Serve several policies: this gateway samples ``policy``, the agents' default, which every agent of a role
+        ``roles`` leaves out samples, and every root agent of the role ``policy`` (:data:`ROOT_ROLE`, the role of a
+        root whose environment entry names none) whatever ``roles`` binds that role to; each other policy is sampled by
+        its own gateway (``runtimes``, by policy id), which renders, samples and parses the calls of the agents whose
+        role ``roles`` binds to it, a root opened with that role included.  The agents stay this gateway's: it opens,
+        authenticates and records them all."""
 
         self.policy = policy
         self.runtimes = dict(runtimes)
@@ -1171,10 +1269,11 @@ class ModelGateway:
         return self if policy is None or policy == self.policy else self.runtimes[policy]
 
     def _policy_of(self, role: str, *, root: bool) -> str | None:
-        """The policy an agent of ``role`` samples (None in a gateway that serves one): the default for a root
-        agent, else its role's."""
+        """The policy an agent of ``role`` samples (None in a gateway that serves one): its role's, else the default.
+        A root agent of :data:`ROOT_ROLE` samples the default whatever that role is bound to: such a binding reaches
+        only the subagents opened with the role."""
 
-        if self.policy is None or root:
+        if self.policy is None or (root and role == ROOT_ROLE):
             return self.policy
         return self.role_policies.get(role, self.policy)
 
@@ -1199,7 +1298,11 @@ class ModelGateway:
         are logged and ignored; the shared renderer is never mutated.
         """
         request = request or RenderRequest()
-        render_kwargs: dict[str, Any] = {}
+        render_kwargs: dict[str, Any] = {
+            k: v
+            for k, v in (getattr(self.renderer, "_platoon_default_render_kwargs", None) or {}).items()
+            if k in self._build_prompt_params
+        }
         if request.render_kwargs:
             unsupported = [k for k in request.render_kwargs if k not in self._build_prompt_params]
             if unsupported:
@@ -1340,7 +1443,8 @@ class ModelGateway:
             parse_kwargs["tools"] = request.tools
         if "prompt" in self._parse_response_params:
             parse_kwargs["prompt"] = prompt
-        parsed, parse_success = self.renderer.parse_response(sequence.tokens, **parse_kwargs)
+        parsed, raw_parse_success = self.renderer.parse_response(sequence.tokens, **parse_kwargs)
+        parse_success = _is_parse_success(raw_parse_success)
         content, thinking = split_message_content(parsed.get("content"))
         unparsed = list(parsed.get("unparsed_tool_calls") or [])
         if unparsed:
@@ -1397,7 +1501,9 @@ class ModelGateway:
 
     def decode_tokens(self, tokens: Sequence[int]) -> list[str]:
         """Each token decoded on its own (per-token logprob entries)."""
-        return self.tokenizer.batch_decode([[token] for token in tokens])
+        if hasattr(self.tokenizer, "batch_decode"):
+            return self.tokenizer.batch_decode([[token] for token in tokens])
+        return [self.tokenizer.decode([token]) for token in tokens]
 
     # ------------------------------------------------------------------ agents
 
@@ -1418,6 +1524,10 @@ class ModelGateway:
             raise agent.refuse_judge("A judge call")
         self._ensure_running()
         self._ensure_open(agent)
+        if kind == "policy" and agent.truncation_stopped:
+            raise TruncationStopError(
+                f"Agent {agent.agent_id} hit the completion token limit and was stopped (stop_on_truncation=True)"
+            )
         runtime = self.runtime(agent.policy)
         if isinstance(request, PreparedCall):
             call = request
@@ -1453,9 +1563,10 @@ class ModelGateway:
         """The answer to a ``policy`` call past the agent's call cap (``AgentSession.over_call_cap``): an assistant
         message without tool calls (:data:`BUDGET_STOP_MESSAGE`), which ends a harness's loop.
 
-        Nothing is sampled or recorded, so it never trains.  The agent counts it in ``budget_stops`` and its misc
-        records the budget under ``budget``.  After :data:`MAX_BUDGET_STOPS` stops, the agent's next call raises
-        :class:`AgentLimitError` instead: a harness that keeps calling after it was told to stop.
+        Nothing is sampled or recorded, so it never trains.  The agent counts it in ``budget_stops``, its call cap's
+        tally in ``stops``, and its misc records the budget under ``budget``.  After :data:`MAX_BUDGET_STOPS` stops,
+        the agent's next call raises :class:`AgentLimitError` instead: a harness that keeps calling after it was told
+        to stop.
         """
         self._ensure_running()
         self._ensure_open(agent)
@@ -1465,9 +1576,10 @@ class ModelGateway:
                 f"{agent.budget_stops} times; no more calls are answered"
             )
         agent.budget_stops += 1
+        agent.call_tally.stops += 1
         agent.misc[BUDGET_MISC_KEY] = {"enforce": "gateway", "max_steps": agent.call_cap, "stops": agent.budget_stops}
         return ChatResponse(
-            call_id=generate_id("platoon-budget-"),
+            call_id=generate_id(BUDGET_STOP_PREFIX),
             model=self.runtime(agent.policy).model_name,
             prompt=ModelInput(chunks=[]),
             tokens=[],
@@ -1489,7 +1601,7 @@ class ModelGateway:
         rollout_id: str,
         trajectory_id: str,
         parent_agent_id: str | None = None,
-        role: str = "policy",
+        role: str = ROOT_ROLE,
         interactions: dict[str, TinkerLLMInteraction],
         goal: str | None = None,
         timeline: CallTimeline | None = None,
@@ -1505,9 +1617,10 @@ class ModelGateway:
         unset.  A child is one level deeper than its parent and inherits its tool access and sampling defaults
         unless they are given, and its parent's ``judges``: a ``judge``-role child of a parent whose judges are off
         is refused (:class:`JudgesOffError`).  A gateway that is shut down refuses (:class:`GatewayShutDownError`).
-        In a gateway that serves several policies the agent samples, for its whole life, the default policy if it is
-        a root agent, else its role's (:meth:`serve_policies`).  Its tools are those its parent's allowlists and its
-        own role's allow (:meth:`limit_tools`).
+        In a gateway that serves several policies the agent samples, for its whole life, its role's policy, else the
+        default: a root agent of its environment entry's root role samples that role's, and one of :data:`ROOT_ROLE`
+        the default (:meth:`serve_policies`).  Its tools are those its parent's allowlists and its own role's allow
+        (:meth:`limit_tools`).
         """
         self._ensure_running()
         fork_step, depth, inherited_access, inherited_sampling = 0, 0, "full", None
@@ -1576,6 +1689,7 @@ class ModelGateway:
             access=access,
         )
         child.tools = parent.tools
+        child.stop_on_truncation = parent.stop_on_truncation and role != JUDGE_ROLE
         return child
 
     def mint_subagent(self, parent: AgentSession, *, role: str, goal: str | None = None) -> AgentSession:
@@ -1585,9 +1699,20 @@ class ModelGateway:
         The child gets its parent's call cap and shares its call tally, so its policy calls count against the
         parent's step budget and the cap bounds the parent and every agent minted under it together: a capped
         harness cannot escape its budget through children.  It also inherits ``policy_only``.
+
+        A parent with ``policy_only`` may mint no ``judge``-role agent (:class:`CallKindRefusedError`).  A judge
+        samples the policy its role is bound to, a frozen judge in a run that binds one, and its calls never train
+        (its subtree makes no trajectory), so through one, code the policy runs would make the ``judge`` calls it is
+        refused.  As for those calls, the refusal comes before the judges switch, and nothing is minted.  Trusted code
+        opens its judges with :meth:`open_subagent` (``EpisodeContext.judge_endpoint``), which this does not limit.
         """
         self._ensure_running()
         self._ensure_open(parent)
+        if parent.policy_only and role == JUDGE_ROLE:
+            raise CallKindRefusedError(
+                "This agent may not mint a judge agent: code the policy runs can read its key, and a judge's calls "
+                "never train"
+            )
         minted = self._minted.get(parent.rollout_id, 0)
         if minted >= self.max_minted_agents:
             raise AgentLimitError(

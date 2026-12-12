@@ -28,7 +28,7 @@ compute on the next.
 | `platoon viz tail\|replay\|show-dump ...` | Open the trajectory viewer on event files or saved trajectories |
 | `platoon config show\|validate CONFIG` | Print the merged config or check it |
 | `platoon harness list\|show NAME` | The harnesses (`platoon-codeact`, `platoon-react`, `platoon-bash`, `mini-swe-agent`, and the installed packages') |
-| `platoon program list\|show NAME` | The episode programs (`single`, `gym`, and the installed packages') |
+| `platoon program list\|show NAME` | The episode programs (`single`, `gym`, `platoon-harness`, and the installed packages') |
 | `platoon env list [CONFIG]\|show NAME` | The environment service schemes, the named environments, and the environments a config selects |
 | `platoon extensions list\|show NAME\|check` | The installed packages' components with their versions, one of them in detail, and what is wrong with them |
 | `platoon sandbox reap RUN_DIR` | Reap the sandboxes a run left running when its process was killed ([Long runs](#long-runs)) |
@@ -90,14 +90,15 @@ The settings you will change most:
 | `train.workflow_config.group_size` | 8 | Rollouts per task |
 | `train.lora_rank` | 32 | Rank of the LoRA training client platoon asks the service for |
 | `train.optimizer.learning_rate` | 3e-5 | Adam learning rate (`beta1`, `beta2`, `eps`, `weight_decay`, `grad_clip_norm` sit beside it) |
-| `train.loss_fn`, `train.loss_fn_config` | `cispo`, clip thresholds 0.0 and 5.0 | The loss the service computes in `forward_backward`; a `loss_fn_config` replaces the default whole, so it names every key its loss takes |
+| `train.loss_fn`, `train.loss_fn_config` | `cispo`, clip thresholds 0.0 and 5.0 | The loss the service computes in `forward_backward` (`cispo`, `ppo`, `importance_sampling`, `score_centering`, ...); `score_centering` accepts `score_centering_is` (`none` or `tis`) and `tis_clip`; a `loss_fn_config` replaces the default whole, so it names every key its loss takes |
 | `train.max_staleness` | none | How many steps rollouts may run ahead of training, and how many policy versions old their data may be before it is dropped; none sets no limit. An environment may raise its own groups' bound ([Settings per environment](#settings-per-environment)) |
 | `train.stale_filter` | `group` | What a too-old group loses: `group`, the whole group, judged by its oldest datum; `datum` (experimental), only its datums beyond the bound, each judged by the oldest version its own model calls sampled ([Per-datum stale masks](#per-datum-stale-masks-experimental)) |
-| `train.max_concurrent_rollouts` | `batch_size × group_size` | Rollouts in flight at once, the permits the groups share: each rollout holds one until it ends, or under `permit_release: group` a group holds its size of them until it ends (`eval.max_concurrent_rollouts`, 256 by default, for an evaluation) |
+| `train.max_concurrent_rollouts` | `batch_size × group_size` | Rollouts in flight at once, the permits training and concurrent evaluation share: each training rollout holds one until it ends, or under `permit_release: group` a group holds its size of them until it ends; `eval.max_concurrent_rollouts` (256 by default) caps evaluation's share of this pool |
 | `train.permit_release` | `rollout` | When permits come back: `rollout`, each as its rollout ends, so the next group starts on them; `group`, the default before 0.4.0, a group's all at once when its workflow returns ([Rollout permits](#rollout-permits)) |
-| `train.workflow_config.rollout_config.max_steps`, `.timeout` | none | Step budget per agent, and time limit of each rollout's root agent in seconds; without one, a harness stops at its own limits (its spec's `timeout_s`, a Harbor task's `[agent] timeout_sec`), which also set a Harbor rollout's deadline ([Harness timeouts](sandboxes-and-harbor.md#harness-timeouts-and-crashes)) |
+| `train.workflow_config.rollout_config.max_steps`, `.timeout`, `.stop_on_truncation` | none, none, `true` | Step budget per agent, time limit of each rollout's root agent in seconds (without one, a harness stops at its own limits: its spec's `timeout_s`, `environments[].harness_timeout_s`, or a Harbor task's `[agent] timeout_sec`, [Harness timeouts](sandboxes-and-harbor.md#harness-timeouts-and-crashes)), and whether a completion truncated at `max_completion_tokens` immediately terminates the rollout cleanly with reward 0 (`stop_on_truncation: true`) |
 | `train.workflow_config.rollout_isolation` | `inprocess` | `process` runs each rollout in its own killable worker process, which sees no GPU (its sandboxes get theirs from their provider) |
 | `train.workflow_config.worker_start_method` | `forkserver` | How a worker process starts: forked from a process that imported the worker's stack once (seconds), or `exec`, a new interpreter that imports it (17-24 s, about a minute with 64 at once) |
+| `train.workflow_config.worker_nodes` | `[]` | Optional multi-node rollout worker endpoints (`local[?slots=N]` and `[tcp://]host:port[?slots=N]`, or `PLATOON_WORKER_NODES` when unset) served by `platoon worker-daemon` on remote nodes sharing the run filesystem |
 | `eval.every` | 0 | Evaluate during training every N training steps; 0 turns it off, and the eval split is then never listed. Evaluation rolls out as training does ([Evaluate during training](#evaluate-during-training)) |
 | `eval.strategy`, `checkpoint.strategy` | unset: steps | The unit of `every`: `step`, a training step, or `epoch`, a pass over the training tasks; a section that sets it and leaves `every` out triggers every 1 of its units ([Cadences in steps or epochs](#cadences-in-steps-or-epochs)) |
 | `eval.at_start` | false | Also evaluate the starting policy, at step 0, before the first update: the point the held-out curve starts from |
@@ -782,25 +783,40 @@ environments:
 | Estimator | What it does | Options |
 |---|---|---|
 | `group` | The workflow's own credit, as an estimator: each member's datums centered on its baseline from the group's completed root rewards, value for value | none |
-| `keyed` | Each agent's rows centered on the mean reward of the group's agents that share its key: under `[task, role]` the roots on the roots' mean and the subagents on the subagents', where `group` centers every agent on its rollout's root baseline | `key`: one or more of `task`, `policy`, `role` and `depth` (default `[task, policy, role]`); `leave_one_out` (default false): the mean of the other agents of its key, an agent alone in its key getting 0 |
+| `maxrl` | Maximum-likelihood RL group credit: centers each completed member's reward on the group baseline (leave-one-out or group mean) and divides by `max(group_mean, min_mean)` when the group's mean reward is strictly positive (best suited to binary `{0, 1}` environments) | `min_mean` (default `1e-6`), `leave_one_out` (default inherits workflow) |
+| `keyed` | Each agent's rows centered on the mean reward of the group's agents that share its key: under `[task, role]` the roots on the roots' mean and the subagents on the subagents', where `group` centers every agent on its rollout's root baseline. An agent whose trajectory names spans trains each scored span on its own reward less a share of the agent's baseline (below) | `key`: one or more of `task`, `policy`, `role` and `depth` (default `[task, policy, role]`); `leave_one_out` (default false): the mean of the other agents of its key, an agent alone in its key getting 0 and its spans, when they hold all of its credit, training against each other to a sum of 0 |
 | `reverse_kl` | On-policy distillation: a frozen teacher scores every token the student sampled, and each action token's advantage is the negative reverse KL between them ([Distill a frozen teacher](#distill-a-frozen-teacher-experimental)) | `teacher` (required): a frozen policy of `policies:`; `kl_coef` (default 1); `reward_coef` (default 0): the weight of the row's reward centered on its member's baseline |
+| `running` | Each scored agent's rows centered on running statistics of the groups that settled before it began sampling, by its role and the stratum of the task's columns, and divided by a running scale: groups of one rollout train. Needs a staleness bound ([Credit groups of one rollout](#credit-groups-of-one-rollout-experimental)) | `strata` (default none), `priors` (default none), `half_life` (default 4), `shrink` (default 8), `clip` (default 3), `cap_penalties` (default true) |
+| `roles` | Each agent role of the entry's trees credited by an estimator of its own, on the group's agents of that role, with an optional KL term and share of the advantage mass per role ([Credit each role of a tree apart](#credit-each-role-of-a-tree-apart-experimental)) | `by_role` (required): each role's `credit`, `options`, `share` and `kl` |
 | a name an entry's `package` registers with `@credit_estimator`, or `module:Class` | yours ([Write a credit estimator](../extending/credit-estimators.md); [`examples/credit-by-role`](../../examples/credit-by-role/README.md) is one of about 40 lines) | its own |
 
 **Where it runs.** The training workflow awaits the entry's estimator once per group, in the trainer process, after
 every member of the group has settled; the error-token filter, the group's verdict and its output come after it, as
 without one. Under `train.permit_release: rollout`, the default, the members have returned their rollout permits by
 then; under `group` the group holds them, and in both modes its label slot, until the estimator returns. Evaluation never runs an
-estimator, so an evaluation's rollouts cost nothing more. An estimator that reads agents (`keyed`, `by_role`) has the
-rollout workers tag each row with the agent that produced it (worker protocol 3), and sees each member's agents: each
-agent's role (the root's is `policy`, a subagent's the role its harness minted it with, `subagent` for
-`ctx.agents.spawn`), its depth and parent, its rows, and its own reward, the processed reward of its trajectory, as
-the converter loaded it onto its action tokens. An agent that was not scored, interrupted or a child whose verifier
-gave no verdict (a judge error, an unparseable or a pending one), has no reward: it enters no baseline, and it has no
-rows. A row that reaches such an estimator without its tags (a workflow subclass that runs its members another way)
-fails its group, with an error that says why. An estimator that raises, or whose `assign` does not return within its
-`assign_timeout_seconds` (600 by default), stops the run with an error that names it and its entry; but a policy's
-scoring that fails (a teacher's service that raised or did not answer within its `sample_timeout_seconds`) fails only
-the group it was crediting, whose verdict is then `failed` and which trains nothing, counted under `credit/failures`.
+estimator, so an evaluation's rollouts cost nothing more. An estimator that reads agents (`keyed`, `running`, `roles`,
+`by_role`) has the rollout workers tag each row with the agent that produced it (worker protocol 3), and sees each
+member's agents: each agent's role (the root's is `policy`, a subagent's the role its harness minted it with,
+`subagent` for `ctx.agents.spawn`), its depth and parent, its rows, and its own reward, the processed reward of its
+trajectory, as the converter loaded it onto its action tokens. An agent that was not scored, interrupted or a child
+whose verifier gave no verdict (a judge error, an unparseable or a pending one), has no reward: it enters no baseline,
+and it has no rows. A row that reaches such an estimator without its tags (a workflow subclass that runs its members
+another way) fails its group, with an error that says why. An estimator that raises, or whose `assign` does not return
+within its `assign_timeout_seconds` (600 by default), stops the run with an error that names it and its entry; but a
+policy's scoring that fails (a teacher's service that raised or did not answer within its `sample_timeout_seconds`)
+fails only the group it was crediting, whose verdict is then `failed` and which trains nothing, counted under
+`credit/failures`.
+
+**Spans.** A program may credit parts of an agent's work apart, by naming spans of the agent's trajectory in its misc
+(`misc["spans"]`: some of its model calls each, with a reward of their own). `keyed` keeps its baseline over the
+agents' own rewards, and trains each call of an agent's scored span on that span's reward less the agent's baseline
+shared equally by its scored spans, and every other call of the agent on nothing: so a span that holds all of an
+agent's credit trains as the agent would, and an agent's advantage does not depend on how many spans its credit was
+cut into. An agent whose trajectory names no spans trains as before. A training group whose agents name spans stops
+the run under any credit that does not read them (an estimator without `reads_spans`, such as `group`, or an entry
+without `credit`), with an error that names the agent, since that credit would train every call on the agent's reward.
+An evaluation's group trains nothing, so it runs whatever its agents name (a train script that builds its
+evaluation's `GroupRolloutWorkflow` itself sets its `phase` to `eval`, as `platoon train` does).
 
 **What loads.** The estimator resolves when the config loads (core's names, then names the entries' packages register,
 then `module:Class`), its options are checked against its schema and its `check` runs: an unknown name, an option it
@@ -816,8 +832,192 @@ keeps its advantages, and the resume trains it with them. An estimator with stat
 as each group is filed, and each full checkpoint saves it with the groups it keeps (`loop_state.credit`), so a resume
 takes up both; a resume whose entry names another estimator than the one that saved the state starts it afresh, with a
 warning. Credit metrics go with the group, recorded in the step that trains it: `keyed` logs
-`credit/keyed/baselines` (the keys a group's agents fell into) and `credit/agent_advantage/abs_avg`, beside the
-`credit/baseline/*` of the workflow's own credit.
+`credit/keyed/baselines` (the keys a group's agents fell into), `credit/agent_advantage/abs_avg` (over its scored
+agents' own advantages) and `credit/token_advantage/abs_avg` (over its action tokens, those that train nothing
+included: the size of what they train with, which the agents' no longer says once spans cut an agent's credit), and
+for a group whose scored agents name spans `credit/keyed/unscored_tokens` (their action tokens in no scored span, which
+train nothing but still count in the loss's normalization), beside the `credit/baseline/*` of the workflow's own credit;
+`running` logs `credit/running/*` ([below](#credit-groups-of-one-rollout-experimental)), and `roles` each role's
+estimator's under `credit/roles/<role>/` with `credit/role_*` of its own
+([further below](#credit-each-role-of-a-tree-apart-experimental)).
+
+## Credit groups of one rollout (experimental)
+
+A group of one rollout has no peers to center on: under the group baselines its root is centered on its own reward and
+never trains, which `platoon config validate` warns of for an entry that sets `group_size: 1`. `credit: running` credits
+each scored agent of such a group against running statistics of the entry's groups that settled before the agent began
+sampling: REINFORCE++'s baseline, scale and clip, with the step's batch replaced by decayed statistics, since an entry's
+groups settle apart and each is credited alone. It suits tasks too costly to roll out more than once per draw, and tasks
+that are each their own prompt, such as those of an environment generator (a paper-to-task pipeline, say) whose every
+draw writes one environment:
+
+```yaml
+train:
+  max_staleness: 4                    # running needs a staleness bound: how far back its statistics reach
+environments:
+  - name: generate
+    # service, harness, ...
+    workflow_config: {group_size: 1}
+    credit: running
+    credit_options:
+      strata: [kind, domain]          # task columns, coarsest first: a Harbor task's index fields, say
+      priors: priors/base-policy.yaml # where the statistics start, relative to the config file
+```
+
+Each scored agent's advantage, on every action token of its rows, is
+`clip((reward - baseline) / scale, -clip, clip)`, and 0 for a negative reward whose advantage would be positive
+(`cap_penalties`):
+
+- **Strata.** An agent's stratum is its task's values of the `strata` columns, in order (the task's own columns, which
+  an estimator reads as `CreditGroup.columns`: a Harbor task's index fields, a dataset loader's columns). Under
+  `[kind, domain]` a task of kind `masked` and domain `chemistry` is in the stratum `(masked, chemistry)`, below
+  `(masked)`, below the root that holds every sample. A task without one of the columns, or with an empty value, is
+  credited at the stratum above it, with a warning once per column.
+- **The baseline** of a stratum is its decayed mean reward shrunk toward its parent's, `(S + shrink * parent) / (W +
+  shrink)`, with `S` and `W` the decayed sums of its samples' rewards and weights, so that a stratum with few samples
+  reads mostly its parent's; the root's is its own mean. **The scale** is the decayed root mean square of the settled
+  samples' residuals, each its reward less the baseline it was credited against, and at least 0.1.
+- **Decay.** A sample enters the statistics at full weight when its group settles, and its weight halves each
+  `half_life` versions of its policy (each twice as many in the scale), so that each outcome counts at the share it
+  settles at, whether its rollout took a minute or an hour.
+- **The read.** An agent reads the statistics as they were when its policy reached the version it sampled at, the
+  oldest of its rows' (`TrainingSample.version`): only what settled before it began, so that how long its own group
+  took to settle does not change its baseline. The statistics are kept as far back as the policy's rows of the entry
+  may be old and still train, their staleness bound (a policy's own `policies.<id>.max_staleness` when it has one,
+  else the entry's `max_staleness`, else `train.max_staleness`), counted from the last settle: an agent that sampled
+  earlier, whose oldest row the stale filter drops, trains at 0. So an entry under `running` needs a bound:
+  `platoon config validate` and `platoon train` refuse a config without `train.max_staleness` (exit 78).
+- **Priors and the warm-up.** `priors` seed the statistics as `weight` samples at each prior mean and residuals of
+  their `scale`, which decay as samples do; they are a mapping, or the path of a YAML or JSON file that holds one,
+  such as a measurement of the policy before training. A prior's `stratum` holds the values as the task's columns hold
+  them: `[3]` for an integer column, `[true]` for a boolean one. Without priors, each agent trains at 0 until the
+  statistics it reads hold 32 settled samples.
+- **Roles and policies.** The agents of each role of each policy have statistics of their own, aged in that policy's
+  versions: the roots apart from their subagents, each role's from the same priors. A composite that credits each role
+  with an estimator of its own gives each its own options.
+- **Unscored agents.** An agent without a reward trains nothing and moves nothing, and so does one whose reward is no
+  finite number, which a reward gone wrong upstream gives (warned of once); a scored agent whose rows were left out
+  still settles.
+
+```yaml
+# priors/base-policy.yaml
+mean: -0.3        # the prior mean reward of every sample
+scale: 0.6        # the prior root mean square of the residuals
+weight: 16        # how many samples each prior weighs as (the default)
+strata:           # prior means of strata, any of them
+  - {stratum: [masked], mean: -0.2}
+  - {stratum: [masked, chemistry], mean: -0.1}
+```
+
+| Option | Default | What it sets |
+|---|---|---|
+| `strata` | `[]` | The task columns the baselines are kept by, coarsest first; none: one baseline |
+| `priors` | none | Where the statistics start: `mean` and `scale` (required), `weight` (16) and `strata`, inline or in a file |
+| `half_life` | `4` | The policy versions over which a sample's weight in the baselines halves; the scale's halves over twice as many |
+| `shrink` | `8` | How many samples a stratum's parent's baseline weighs as in the stratum's |
+| `clip` | `3` | The largest advantage, in either sign |
+| `cap_penalties` | `true` | A negative reward never gets a positive advantage, whatever its stratum's baseline |
+
+The statistics move only as each group settles, and are the estimator's state, which each full checkpoint saves with
+the groups it keeps, so a resume credits as the run would have: for each role, the oldest statistics a read may still
+need and every settle since, from which the resume rebuilds the rest exactly. A row of `checkpoints.jsonl` holds that
+inline: about one copy of the statistics, over the strata of recent samples, and the settles of the bound's versions,
+some 20 kB for a hundred strata, a bound of 10 and 16 settles a version. An entry that sets `group_size: 1` under
+`running` is not warned of. The step's metrics add, over the agents `running` credited:
+`credit/running/advantage/avg` (the mean advantage, about 0 while the baselines keep up),
+`credit/agent_advantage/abs_avg`, `credit/running/baseline/avg`, `credit/running/scale/avg`, `credit/running/age/avg`
+(the policy versions between an agent's sampling and its credit), and the shares of agents in the warm-up
+(`credit/running/warmup`), whose statistics were no longer kept (`credit/running/out_of_ring`), clipped
+(`credit/running/clipped`) and capped (`credit/running/capped`).
+
+## Credit each role of a tree apart (experimental)
+
+An entry whose agent trees hold several roles may need other credit for each. In an environment generator, a
+paper-to-task pipeline say, the root writes one task per draw and hands it to children that solve it: the root has no
+peer in its group, and needs a baseline across groups, while the solvers of one task are each other's peers.
+`credit: roles` credits each role with an estimator of its own, in the group's one credit call:
+
+```yaml
+train:
+  max_staleness: 4                        # running's statistics reach as far back as rows may be old
+environments:
+  - name: generate
+    # service, harness, ...: a root that writes a task and mints children of role solver to solve it
+    workflow_config: {group_size: 1}       # one task per draw
+    credit: roles
+    credit_options:
+      by_role:
+        policy:                            # the root agent's role: the generator
+          credit: running
+          options: {strata: [kind], priors: priors/generator.yaml}
+          share: 0.1                       # its share of the advantage mass the policy's rows carry
+        solver:                            # the role its harness mints the solvers with
+          credit: keyed
+          options: {key: [role], leave_one_out: true}   # each solver against the task's other solvers
+```
+
+- **Each role's estimator.** `by_role.<role>.credit` names it as an entry names its own (core's, a name a package
+  registers, or `module:Class`; not `roles`), with its `options`, checked as an entry's `credit_options` are, and it
+  credits the group's agents of that role alone: a view of the group (`CreditGroup.only`) over the very rows, every
+  member in its order, holding only the role's agents and their rows. It sees only the groups that hold an agent of
+  its role, settles them as the run files them, and records its metrics under `credit/roles/<role>/` in place of
+  `credit/` (`credit/roles/policy/running/advantage/avg`). An agent whose role `by_role` does not name trains nothing:
+  its rows get advantages of 0, with a warning once per role, so name every role that should train. A role's
+  `running` reads its priors file relative to the config file, as an entry's does.
+- **A share of the mass** (`share`, above 0 and below 1). One policy trains all of its roles' rows in one loss, under
+  one learning rate and one token mean per microbatch, so a role whose advantages are large or whose rows are long
+  takes most of each update, and a fixed weight drifts as the roles' masses do. `share` holds the role's share of the
+  advantage mass its policy's rows of the entry carry, `sum |A|` over their action tokens, with a positive weight on
+  its rows: `w = share / (1 - shares) * M_unshared / M_role`, where `M_role` is the decayed mass of the role's rows as
+  its estimator (and its KL term) left them, per settled group, `M_unshared` that of the named roles of its policy
+  without a share, and `shares` the sum of the shares of the roles whose mass is known. The masses move only as groups
+  settle, each halving every 4 versions of its policy, and a group's weight reads them as they were when the group's
+  agents of the role began sampling (the oldest version of their rows, as `running` reads its statistics, kept as far
+  back as the rows may be old and still train): fixed before the group was sampled, the weight is blind to its outcome
+  and to how long it took to settle, so it keeps the estimator's signs and expectation, where a weight read as each
+  group is credited would lean toward the groups that settle late, or early, as the masses drift. A group whose agents
+  began sampling before the masses were known reads them as they are when its credit begins, and until its role's mass
+  and the unshared roles' mass are known, a role trains at weight 1. When a role with a share first carries mass (as
+  `running`'s warm-up ends, say), its policy's masses start over from that group, so that both cover the same groups.
+  Shares add up to less than 1, and each share's policy has a named role without one. The share is of the mass before
+  the optimizer, which weighs each update its own way: read it beside the step's metrics by role (below).
+- **A KL term** (`kl: {to, coef}`). After the role's estimator, each action token of its scored agents' rows adds
+  `-coef * (logprob - to's logprob)`, the reverse KL to the frozen policy `to`, a `policies:` entry with
+  `trainable: false` of the student's tokenizer, scored as `reverse_kl` scores its teacher's ([Distill a frozen
+  teacher](#distill-a-frozen-teacher-experimental)): in the trainer, after the group's rollouts returned their permits,
+  each call bounded by `to`'s `sample_timeout_seconds`. A call that fails fails the group alone. Off unless set.
+- **What loading refuses** (exit 78, `platoon config validate` too), each problem under its path: a role's estimator
+  that does not resolve, that is `roles`, or whose options it refuses
+  (`environments.0.credit_options.by_role.solver.options.key: ...`), and what its own check refuses (`running` needs a
+  staleness bound); a `share` outside (0, 1), shares that add up to 1 or more, a share on every role, or a share whose
+  role's agents sample a policy (`agents.roles.<role>.policy`, the root's role `agents.policy`) that no named role
+  without a share samples, which could never hold (two adapters: the generator's rows are a lane of their own); a `kl`
+  whose `coef` is not above 0, or whose `to` is not a frozen policy of `policies:`, is `main`, or reads another
+  tokenizer. A frozen policy that a role's `kl` names is not warned of as unused, and an entry of `group_size: 1` under
+  `roles` is not warned of. `lock.json` records each role's options, defaults included, in the entry's record, and each
+  role's estimator in a record of its own (`level: role`): what it resolved to, and the distribution and version that
+  provide it.
+- **Its state.** Each role's estimator's state and the masses of each version a weight may still read, which each full
+  checkpoint saves with the groups it keeps; a resume gives each role's estimator its own back, and starts afresh, with
+  a warning, the estimator of a role whose `credit` changed.
+
+Each group's metrics add `credit/role_mass/<role>`, the advantage mass of the role's rows as they train, summed over
+the step's groups (`credit/role_groups` counts them); `credit/role_weight/<role>`, the weight the rows of a role with a
+share trained at; and `credit/role_kl/<role>`, the mean reverse KL per action token of a role with a KL term. A run with an entry under
+`roles` also logs at each step, by the role of each row's agent, over the rows of every entry (a row of an entry whose
+estimator reads no agents counts in the whole, under no role):
+
+| Metric | What it is |
+|---|---|
+| `roles/<role>/mass_share` | The role's share of the advantage mass the step sends, its rows' absolute advantages summed over their action tokens, each microbatch's scaled as it is sent: under one policy, how much of each update the role takes |
+| `roles/<role>/log_ratio/abs_avg` | The mean absolute log of the importance ratio `r` over its action tokens, `r` a token's probability as the step trains it over its probability as it was sampled: how far its rows drifted from their sampler, as they aged |
+| `roles/<role>/ratio_outside_frac` | The share of its action tokens whose `r` is outside `[0.5, 2]` |
+| `roles/<role>/entropy` | The sampler's entropy over its action tokens: the mean negative log-probability they were sampled at, as `optim/entropy` is the policy's |
+
+A trained policy other than `main` logs its own under `policies/<id>/`, whether the policies step in lockstep or each
+on its own clock. A run with no entry under `roles` logs none of these, and steps as it did. KL to the starting
+checkpoint is not among them: it needs a scorer of the starting weights; a role's `kl` logs `credit/role_kl/<role>`
+against its frozen policy.
 
 ## Distill a frozen teacher (experimental)
 
@@ -895,11 +1095,15 @@ agents:
 ```
 
 - **Which agent samples which policy.** The root agent samples `agents.policy`, `main` without it (a policy the run
-  trains). An agent its harness or program opens with a role (`ctx.agents.spawn(..., role=...)`, `POST
+  trains), unless its entry gives it a role of its own ([below](#give-an-entrys-root-agent-a-role-experimental)). An
+  agent its harness or program opens with a role (`ctx.agents.spawn(..., role=...)`, `POST
   /v1/platoon/agents {"role": ...}`, an episode program's judge) samples that role's policy for its whole life, and
-  `agents.policy` when `agents.roles` names none for its role. A request never
-  picks a policy, and only text crosses between policies: each agent renders, samples and parses with its own policy's
-  renderer and tokenizer.
+  `agents.policy` when `agents.roles` names none for its role. A harness in a task sandbox, whose agent key code the
+  policy runs can read, mints no `judge` agent (HTTP 403), whose calls would sample the judge's policy and never
+  train. It still mints agents of other roles, and one whose role `agents.roles` binds to the judge's policy samples
+  that policy, as a frozen helper does. Harnesses on the rollout host and programs open judges as before. A request
+  never picks a policy, and only text crosses between policies: each agent renders, samples and parses with its own
+  policy's renderer and tokenizer.
 - **What trains.** `main`, and each policy of `policies:` that does not say `trainable: false` ([Train several policies
   in lockstep](#train-several-policies-in-lockstep-experimental)). A frozen policy's agents make no rows: their rewards
   still reach the credit (an estimator that reads agents sees them, with their policy), and each row is stamped with
@@ -914,14 +1118,68 @@ agents:
   `agents.policy`; roles bound to several policies beside a workflow that cannot bind them (`binds_policies`, which
   `GroupRolloutWorkflow` declares); and either key under `trainer: sft`, which rolls nothing out. A frozen policy that
   no agent samples and no entry's `credit_options` names is only warned of, and so is a policy bound to the role
-  `policy`, the root agent's, which the root never samples.
-- **What a resume checks.** A run with `policies:` or `agents:` records each policy's model, renderer and whether it
-  trains, a frozen one's `load_checkpoint_path`, and each role's policy, in its `identity.json`, never a URL: a resume
-  that adds or removes a policy, changes one of those, or binds a role elsewhere stops with exit code 78, naming each
-  change; one that reaches the services at new URLs resumes. A run without either key writes and checks what it always
-  did.
+  `policy`, the role of a root whose entry names none, which such a root never samples.
+- **What a resume checks.** A run that declares `policies:` or binds a role to a policy records each policy's model,
+  renderer and whether it trains, a frozen one's `load_checkpoint_path`, each role's policy, and, when some entry's
+  root takes another role than `policy`, every entry's root role, in its `identity.json`, never a URL: a resume that
+  adds or removes a policy, changes one of those, binds a role elsewhere or gives the roots of an entry the run has
+  another role stops with exit code 78, naming each change; one that reaches the services at new URLs resumes, and so
+  does one that adds or drops entries. A run that recorded no root role refuses an entry whose root takes another role
+  than `policy`: its record cannot tell an entry that joins the run from one whose roots change role. Any other run,
+  such as one whose `agents:` only limits tools, writes and checks what it always did, whatever its root roles.
 - **What a program reads.** Each `TinkerLLMInteraction` of an agent tree names the policy that sampled it (`policy`,
   None in a run of one policy), so a program that trains on its agents' interactions keeps the frozen policies' apart.
+
+### Give an entry's root agent a role (experimental)
+
+An entry's root agent takes the role `policy`, so it samples `agents.policy`. An entry may give its root another role,
+`agents.root_role`, whose binding then chooses the policy the root samples and whose `tools` it may call: the roots of
+one entry may sample a frozen policy while another entry's train, as a frozen control arm beside a trained one, or an
+evaluation entry's roots may sample a frozen judge, through a role of their own bound to it, on items whose verdicts
+are known.
+
+```yaml
+policies:
+  generator: {model_name: <base model>, renderer_name: <renderer>, trainable: false}
+agents:
+  roles:
+    generator: {policy: generator}              # the roots of the entries whose root role is generator
+environments:
+  - name: author
+    service: ...
+    harness: ...
+    agents: {root_role: generator}              # its roots sample the frozen generator, its subagents main
+  - name: solve
+    service: ...
+    harness: ...
+    agents: {root_role: solver}                 # unbound: its roots sample agents.policy, their rows tagged solver
+```
+
+- **Which role a root takes.** Its entry's `agents.root_role`, else the one its episode program declares
+  (`@pt.program(name, root_role=...)`), else `policy`; an entry that sets `root_role: policy` overrides its program's.
+  An entry whose harness is a TOML spec may set it too: it is the one `agents` setting that applies to a spec.
+- **Which policy the root samples.** Its role's (`agents.roles.<role>.policy`), else `agents.policy`, for its whole
+  life, and its role's `tools` limit it as they limit every agent of the role. A root of the role `policy` samples
+  `agents.policy` whatever `agents.roles.policy` says, as before. The config binds each role to its policy: a program
+  names a role, never a policy, and a request never picks either. A root bound to a frozen policy makes no rows,
+  while the trained agents under it train; `agents.policy` itself may not be frozen.
+- **What carries the role.** The root's trajectory records it (`misc.agent.role`), its rows are tagged with it for a
+  credit estimator that reads agents (`keyed` on `role`), and a harness and a program read it (`ctx.role`,
+  `ep.root.role`).
+- **What loading checks.** A `root_role` that is no non-empty name is refused (exit 78), and so is `verifier` or
+  `judge`, the roles of the agents platoon opens to judge others, which never train: a root that judges takes a role
+  of its own, bound to the judge's policy. So is a run in which only roots sample and none samples `agents.policy`,
+  which would train nothing: every entry's root takes a role bound to another policy, and every entry sets
+  `agents.max_depth: 0`. A root role that `agents.roles` does not name but that looks like a misspelling of a role it
+  names, or of platoon's own (`generater` beside `generator`), is warned of, since its roots would sample
+  `agents.policy`; `platoon config validate --no-resolve` reads only the root roles entries name, not their programs'.
+- **What a resume checks.** A run that records its policies (above) records the root role of each entry, its
+  program's included, so each entry's program is resolved when the run starts, and one that does not resolve stops the
+  start (exit 78), where before only its rollouts failed. A resume that gives the roots of an entry the run has another
+  role stops with exit code 78; entries may join the run or leave it, and the record takes up those that join, so that
+  a later resume checks them too.
+- **What stays as it was.** An entry that names no root role, with a program that declares none, sends every rollout
+  request as before: its route leaves the key out.
 
 ## Train several policies in lockstep (experimental)
 
@@ -973,7 +1231,7 @@ policy on its own clock](#step-each-policy-on-its-own-clock-experimental)):
   agent of its role ran) does not step and keeps its sampler and version, and the step's metrics record it
   (`train/policies/<id>/batch/skipped_optimizer`).
 - **Publishing.** Each policy that stepped publishes its new sampler and counts one more version of its own; the
-  rollout workers get it through that policy's binding file. The root agents' policy (`agents.policy`) may be any
+  rollout workers get it through that policy's binding file. The agents' default policy (`agents.policy`) may be any
   trained policy; its binding is the workers' default.
 - **Step hooks.** A [step hook](../extending/step-hooks.md) may update any trained policy: `end.train(policy, ...)`
   and `end.learner(policy, ...)` go through that policy's own learner, its metrics under its prefix
@@ -989,6 +1247,13 @@ policy on its own clock](#step-each-policy-on-its-own-clock-experimental)):
   save, fails the step, as it does for one policy, with a note that names the policy and its service (`policy worker,
   on http://<host>:<port>: optim_step failed`), in the step's own updates, a step hook's and a trainer's own
   (`run.learner`) alike; supervision restarts the start, which resumes every policy from the last checkpoint.
+- **Two adapters on one service.** A trained policy without `tinker_base_url` trains on the run's service, beside
+  `main`, in a Tinker session of its own, and two trained policies of one `model_name` on one service are two LoRA
+  adapters of it. The run is only as sound as the service keeps them apart: each with its own Adam state and steps,
+  samplers that serve its own weights, a model that outlives the other's session, and a save that reopens with its
+  optimizer while the other trains (RFC 0021's U1 to U4). Check a service with
+  [`platoon.testing.check_shared_service`](test-extensions.md#check-a-shared-tinker-service) before you train two
+  adapters on it, and give each policy a service of its own (`tinker_base_url`) where it fails.
 
 **Checkpoints.** Each checkpoint saves every trained policy. The policies other than `main` save first, at the same
 time, each on its own service into `<run>/policies/<id>/checkpoints.jsonl`; then `main` saves into the run's
@@ -1140,12 +1405,13 @@ agents:
 - **Which agents it limits.** Every agent opened with the role: a child its harness spawns
   (`ctx.agents.spawn(..., role=...)`, whose role is `subagent` unless it says otherwise), mints (`POST
   /v1/platoon/agents {"role": ...}`) or its program opens (a `judge`, a `verifier`), and the root agent when the list
-  is under its role, `policy`. An agent under a limited one keeps that limit, besides its own role's: a child never
-  sees more tools than its parent, as with tool access (`agents.child_access`). A verifier (`child_grading:
-  verifier`) is the exception, as for its access (`agents.verifier.access`): it runs under the child it judges, but
-  is limited by the lists of the agent that spawned that child and its own role's, `verifier`, not by the child's. A
-  role may give `tools` alone: its agents sample `agents.policy` (`main` without it), as a role `agents.roles`
-  leaves out does.
+  is under its role: `policy`, or its entry's root role ([Give an entry's root agent a
+  role](#give-an-entrys-root-agent-a-role-experimental)). An agent under a limited one keeps that limit, besides its
+  own role's: a child never sees more tools than its parent, as with tool access (`agents.child_access`). A verifier
+  (`child_grading: verifier`) is the exception, as for its access (`agents.verifier.access`): it runs under the child
+  it judges, but is limited by the lists of the agent that spawned that child and its own role's, `verifier`, not by
+  the child's. A role may give `tools` alone: its agents sample `agents.policy` (`main` without it), as a role
+  `agents.roles` leaves out does.
 - **Where it holds.** In every listing of tools an agent gets (`ctx.list_tools()`, MCP `tools/list`), after its tool
   access level, and where the gateway runs a call (`ctx.call_tool()`, MCP `tools/call`), so that a harness that calls
   a tool its listing does not hold is refused too. A call to another tool comes back to the agent as an error result
@@ -1218,8 +1484,9 @@ evaluate. The first evaluation is at step `every`. With `eval.at_start: true` th
 step 0, and the first update waits until that evaluation ends, so that the held-out curve starts at the base model, or
 at the weights `checkpoint.load_checkpoint_path` loads; with evaluation off, `eval.at_start` is ignored, with a
 warning. An evaluation runs beside training and is logged when it ends, at the step training has reached by then, with
-`eval/step`, the step it evaluated. `eval.max_concurrent_rollouts` (256 by default) counts its rollouts at once, beside
-training's.
+`eval/step`, the step it evaluated. `eval.max_concurrent_rollouts` (256 by default) caps how many evaluation rollouts
+run at once, and each evaluation group also draws permits from training's shared `train.max_concurrent_rollouts` pool so
+training and evaluation together never spike total in-flight rollouts past `train.max_concurrent_rollouts`.
 
 Its rollouts run as training's do: `eval.workflow_config` is laid over `train.workflow_config`.
 
@@ -1462,7 +1729,8 @@ renders prompts, runs rollouts, builds training data and calls the service.
   starts no rollout after it.
 - **What platoon asks for:** a LoRA training client of `train.model_name` with rank `train.lora_rank` (or one
   restored from a checkpoint, below), `forward_backward` with `train.loss_fn`, `optim_step` with the Adam settings,
-  and sampling clients for the current weights.
+  and sampling clients for the current weights. Two trained policies of one base model on one service also need it to
+  keep their adapters apart, which [`check_shared_service`](test-extensions.md#check-a-shared-tinker-service) checks.
 - **SDK version:** the `tinker` extra pins the Tinker SDK; [RFC 0006](../rfcs/0006-backend-profiles-and-sdk-upgrade.md)
   proposes backend profiles and the SDK upgrade.
 
@@ -1562,7 +1830,7 @@ and `gpt_oss_medium_reasoning`. platoon adds `chat_template`:
 |---|---|---|
 | `enable_thinking` | true | Passed to the template; a request may override it through `chat_template_kwargs` |
 | `preserve_thinking` | unset | Passed to the template when set; a request may override it |
-| `reasoning_effort` | unset | Passed to the template when set |
+| `reasoning_effort` | unset | Passed to the template when set; a request may override it through `chat_template_kwargs` (an episode program can so give each rollout its own effort: [Programs over a TOML spec](../tutorials/programs.md#programs-over-a-toml-spec)) |
 | `chat_template_kwargs` | `{}` | Any other template variables |
 | `tool_call_parser` | `auto` | The [tool-call parser](models-and-tool-calling.md#set-the-parser): `auto`, a parser's name, `package.module:attr` or `none` |
 | `reasoning_tags` | `auto` | The reasoning tags, when the model's are not its format's: a pair such as `["<think>", "</think>"]`, or `none` |
@@ -2055,6 +2323,7 @@ Each step prints its metrics and logs them to W&B. Start with these:
 | `rollout_client/start_limit/releases/<cause>` | Mostly `first_call` | Many `end` or `timer`: the rollouts make no model call through platoon's gateway, or fail before one, so the limit bounds whole rollouts: turn it off for this workload, or fix the failures |
 | `rollout_client/cpu_saturation` | Below 1 | The client machine is out of CPU: use fewer concurrent rollouts or a bigger node |
 | `rollout_client/agent_step_tool_fraction` | Depends on the environment | Most of each step is spent in tools and the environment, not the model |
+| `web_guard/checked`, `web_guard/flagged`, `web_guard/flagged_<kind>` | `flagged` near 0 | Trajectories checked and flagged by declarative `environments[].web_guard` ([Network policies and filtered egress](sandboxes-and-harbor.md#network-policies-and-filtered-egress)), with per-rule breakdown under `web_guard/flagged_<kind>` (e.g. `egress`, `host`, `reward-tamper`, `code-fetch`, `infra`) |
 
 A step's `batch/*` metrics, each label's `batch/<column>/<label>/*` included, cover the groups the step trained on,
 leaving out groups dropped as stale (`max_staleness`), which `stale_groups` counts. A step's rollout and credit metrics

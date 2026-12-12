@@ -2,7 +2,424 @@
 
 What each release of platoon changes. Platoon's version is below 1.0: a minor release (0.3.0) may change the Python
 API, the config format or the command line, and a patch release (0.2.1) only fixes bugs. To stay on one minor
-release, require a range such as `platoon[tinker,ors]>=0.5,<0.6`.
+release, require a range such as `platoon[tinker,ors]>=0.7,<0.8`.
+
+## 0.7.0 (2026-12-09)
+
+### New features
+
+- **Concurrent evaluation shares training's rollout `PermitPool`.** During `platoon train`, `eval_worker` now reserves
+  permits from evaluation's own `PermitPool` (`eval.max_concurrent_rollouts`) and then from training's shared
+  `PermitPool` (`train.max_concurrent_rollouts`, exposed on `SharedState.rollout_permits`), preventing concurrent
+  evaluation from spiking total in-flight rollouts above `train.max_concurrent_rollouts` while still capping
+  evaluation's share at `eval.max_concurrent_rollouts`.
+
+- **In-environment `platoon-harness` team sessions (`platoon-harness>=0.2,<0.3`, RFC 0082 & RFC 0083).** Upgraded the
+  `platoon-harness` extra to `>=0.2,<0.3` and added `harness_options.toolchain` (plus optional `memory_mb`) on
+  `harness: platoon-harness` / `program: platoon-harness` so a team can run its entire session inside a task sandbox
+  (`placement: task_sandbox`, or `placement: auto` on a sandboxed service like Harbor). Each agent launches with
+  `Gateway.in_environment=True` and `Gateway.environment_path` set to the task image's original `PATH`, keeping each
+  harness's native coding tools (OpenHands, pi, scripted) while remaining sealed to Platoon's gateway, supporting
+  `network: none` Unix-socket gateway routes, portable read-only toolchain conformance results
+  (`<toolchain>/conformance/<driver>.json`), `policy_only` enforcement across root and minted members, and importing
+  the session record back to `PLATOON_HARNESS_HOME` on the host without requiring `bash` or `tar` in the task image.
+
+- **Harbor network policies (`network_mode` / `allowed_hosts`), rootless host-side `EgressProxy`, and declarative
+  `environments[].web_guard`.** Harbor tasks can now declare `network_mode` (`"no-network"`, `"public"`, or
+  `"allowlist"`) and `allowed_hosts` across `[environment]`, `[agent]`, `[verifier]`, and `[verifier.environment]`
+  (with `[agent]` and `[verifier]` overriding `[environment]`, and `[verifier.environment]` inheriting `[verifier]`).
+  Environment configs can set `service_kwargs.network_policy` to `"task"`, `"none"`, or a structured mapping
+  (`{mode, allowed_hosts, extra_allowed_hosts, agent_extra_allowed_hosts, verifier_extra_allowed_hosts, blocked_hosts,
+  blocked_hosts_files, allow_non_global}`). When filtered egress is active (`allowlist`, or `public` with any
+  `blocked_hosts` / `blocked_hosts_files`), Platoon runs sandboxes with `network="none"` and routes outbound
+  HTTP/HTTPS through a host-side rootless async `EgressProxy` (`platoon.sandbox.egress`) over
+  `SandboxSpec.upstreams["egress"]` with TLS ClientHello SNI verification, SSRF/loopback/private-IP blocking,
+  default-deny wildcard/exact host matching, upstream `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY` proxy chaining for
+  proxy-only HPC enclaves, and live phase switching between agent and verifier phases;
+  `GvisorProvider` defaults `host_uds="open"` so `network="none"` gVisor sandboxes can reach the gateway and egress
+  Unix sockets. As defense-in-depth, `environments[].web_guard` (`platoon.guards.web_guard`) declaratively checks
+  runtime egress denials and agent tool-call actions (never chain-of-thought text) for blocked hosts, reward tampering,
+  code/repo fetching, infrastructure endpoints, dataset/task sources, and custom regex patterns, enforcing
+  `enforcement: zero_and_mask | zero | mask | log` (with deferred error-completion masking) and forwarding `web_guard/*`
+  telemetry from rollout workers ([Network policies and filtered egress](docs/how-to/sandboxes-and-harbor.md#network-policies-and-filtered-egress)).
+
+- **Multi-node rollout workers (`platoon worker-daemon` and `workflow_config.worker_nodes`).** Added a cluster-agnostic
+  TCP worker daemon (`platoon.train.workers.daemon`) and remote worker pool (`platoon.train.workers.remote`) so
+  `rollout_isolation: process` can fan rollout subprocesses and task sandboxes across multiple nodes on any cluster
+  (Slurm, PBS, or bare metal) with a shared filesystem. Configure endpoints via
+  `train.workflow_config.worker_nodes` / `eval.workflow_config.worker_nodes` or `PLATOON_WORKER_NODES`
+  (comma-separated `local[?slots=N]` and `[tcp://]host:port[?slots=N]` entries; optional shared-secret auth via
+  `PLATOON_WORKER_TOKEN` / `--token`), with least-loaded slot scheduling, per-node forkserver preloading, thread-safe
+  atomic sampling-binding publication, and automatic crash/disconnect failover.
+
+- **Harbor read-only named compose volumes, namespaced MCP `concurrent_tools`, and Apptainer + rootless Podman OCI
+  builds.** Harbor's compose planner (`COMPOSE_RULE = "harbor-c178c20-readonly-volumes-v1"`) now preserves `read_only`
+  flags on named compose volumes (enabling isolated solver/world/verifier stacks such as Toolathlon v2 where the solver
+  mounts shared state read-only). `service_kwargs.concurrent_tools` now accepts explicitly listed namespaced MCP tools
+  (`server__tool`, validated against the MCP name syntax) alongside generic tools. The `oci` SIF builder
+  (`platoon.envs.harbor.builders`) now supports Apptainer via rootless `podman build` + `podman save oci-archive:` +
+  `apptainer build` (automatically passing `--runtime runsc` with rootless flags including `overlay2=none` when gVisor
+  `runsc` is on `PATH`, enabling multi-stage builds and non-root `USER` steps without `/etc/subuid`).
+
+- **Tinker SDK `>=0.40.1` / `tinker-cookbook >=0.7.1`, `tml_v0` (Inkling) support, `credit: maxrl`,
+  `loss_fn: score_centering` + TIS, `stop_on_truncation`, and Harbor/ReAct options.** Upgraded Tinker SDK and
+  `tinker-cookbook` compatibility (clean handle-less R3 `routing_replay` without monkey-patching `SampleResponse`,
+  `bool`→`int64` `TensorData` encoding, and `ParseTermination` / `tml_v0` renderer support). Added built-in
+  `credit: maxrl` (`platoon.train.credit.maxrl`) for maximum-likelihood RL credit assignment on binary-reward
+  environments, native `loss_fn: score_centering` with optional truncated importance sampling (`score_centering_is: tis`,
+  `tis_clip`) and `score_centering/*` diagnostics, `rollout_config.stop_on_truncation` (default `True`: immediately
+  stops truncated rollouts cleanly with reward `0.0` instead of nudging the harness), `environments[].harness_timeout_s`
+  plus Harbor `service_kwargs.agent_timeout_s` and `service_kwargs.prompt_filter`, and `platoon-react` context
+  compaction and strict tool-call options.
+
+- **gVisor sandbox provider (`provider: gvisor`) and gVisor pod services on Singularity/enroot.** Added
+  `platoon.sandbox.gvisor.GvisorProvider` adapting `hpc_sandbox.GvisorProvider` (rootless `runsc`, full root
+  capabilities inside the Sentry without `--fakeroot` or subordinate ids, built-in `--overlay2`, and `network: none`).
+  `platoon prepare` and `platoon harbor images build` also select the SIF image builder (`oci` / `def`) for SIF-backed
+  `gvisor` entries while keeping `enroot` / `oci` image backends registry-pulled.
+  Setting `gvisor: true` (or a mapping of gVisor options) in `singularity` or `enroot` `provider_options` also enables
+  the `privileged` capability and routes `privileged: true` / `cap_add` stack sidecars to `runtime="gvisor"` inside the
+  pod.
+
+- **Episode programs take options (RFC 0016): `@pt.program(name, options=..., check=...)` and
+  `environments[].program_options`.** A program had nowhere to put its settings but `rollout_config.extra`, which
+  nothing checks: a misspelled key there loaded, and the program read its default. Now a program declares the schema of
+  its options (a dataclass, a pydantic model, or a function that parses the options' mapping), an environments entry
+  sets them next to its `program`, in `program_options`, with `eval_overrides.program_options` merged over them, key by
+  key, for its evaluation rollouts, and the program reads them parsed, with its defaults, as `ep.options`
+  (`pt.EpisodeContext[MyOptions]` types them). They are checked when the config loads, in `platoon config validate`,
+  `platoon prepare` and before `train`, `eval` or `rollout` runs anything: a key the program does not take fails with
+  exit code 78 and a did-you-mean, and so does a value its schema refuses; a program that declares no options takes
+  none, and an entry without a harness, which runs no program, takes none either. A program's `check(options, ctx)`, a
+  plain function, refuses an entry it cannot serve by raising `ValueError`: it runs when a training or an evaluation
+  config loads, in `platoon config validate` and before `train`, `eval` or `rollout` runs anything, their `--prepare`
+  included, once for each phase the command runs, with that phase's options and a `pt.CheckContext` (the entry, the
+  phase and the entry's rollout config of that phase), and its message is a configuration error that names the entry,
+  the program and the phase. A file of environments alone, and `platoon prepare`, which loads only a config's
+  environments, give no run's rollout settings, so they run no check. `lock.json` records the options each entry ran
+  its program with, defaults included, per phase, as it records a TOML harness spec's; `platoon program show` lists a
+  program's options, each with its type, default, allowed values or range and description, and its check;
+  `platoon.testing.run_episode` takes `program_options`. A named environment that names its program may set that
+  program's `program_options` and `eval_overrides.program_options`, which apply beneath the entry's own while the entry
+  that selects it keeps the program. The program-reward-shaping example and the reward guide's step-cost program now
+  take their settings as options ([Episode programs](docs/tutorials/programs.md#reference)). A config that sets no
+  program options runs as before, request for request: a route leaves empty `program_options` out.
+- **A root role per environment entry (experimental): `environments[].agents.root_role`.** An entry's root agent took
+  the role `policy` and sampled `agents.policy`, whatever its entry; now an entry may give its root another role, and an
+  episode program may declare the role of its roots (`@pt.program(name, root_role=...)`), which an entry's own
+  `root_role` overrides. The role chooses, for the root's whole life, the policy it samples
+  (`agents.roles.<role>.policy`, else `agents.policy`) and the tools it may call (`agents.roles.<role>.tools`), and it
+  is recorded on the root's trajectory and its rows' tags (`misc.agent.role`, `keyed` credit on `role`, `ctx.role`,
+  `ep.root.role`). The config still binds each role to its policy, and a request still never picks one. So a root may
+  now sample a frozen policy through a role bound to it, for a frozen control arm beside a trained one, or an evaluation
+  entry that runs a frozen judge on known items: its rows make no datums, while the trained agents under it train
+  (`agents.policy` itself may not be frozen, as before). A root of the role `policy` samples `agents.policy` whatever
+  `agents.roles.policy` says, as before. No root takes `verifier` or `judge`, the roles of the agents platoon opens to
+  judge others, which never train: a root that judges takes a role of its own, bound to the judge's policy. An entry
+  whose harness is a TOML spec may set `root_role` too, the one `agents` setting that applies to a spec. Loading, and
+  `platoon config validate`, refuse a run in which only roots sample and none samples `agents.policy` (every entry's
+  root of a role bound to another policy, with `agents.max_depth: 0`), and warn of a root role that looks like a
+  misspelling of a role `agents.roles` names or of platoon's own. In a run that records its policies in `identity.json`
+  (one that declares `policies:` or binds a role to a policy), the record holds every entry's root role when some root
+  takes another role than `policy`: a resume that gives the roots of an entry the run has another role stops with exit
+  code 78, naming it, while entries may still join the run (which the record then takes up) or leave it; one that adds
+  an entry whose root takes another role to a run that recorded none stops too, since the record cannot tell it from a
+  change. Such a run resolves each entry's program when it starts, for the role it declares, so a program that does not
+  resolve now stops the start (exit 78), where before only its rollouts failed ([Give an entry's root agent a
+  role](docs/how-to/train-and-eval.md#give-an-entrys-root-agent-a-role-experimental)). A config that names no root role,
+  with programs that declare none, runs as before, request for request: a route leaves an unset `root_role` out, and
+  `identity.json` gains no key.
+- **Credit each role of a tree apart (experimental): `credit: roles`.** An entry whose agent trees hold several roles,
+  such as an environment generator's (a paper-to-task pipeline, say), whose root writes a task once per draw and whose
+  children solve it, credits each role with an estimator of its own in the group's one credit call:
+  `credit_options.by_role.<role>` names it (`credit`) with its `options`, as an entry names its own, and it credits the
+  group's agents of that role alone, on a view of the group over the very rows, its metrics under
+  `credit/roles/<role>/`. An agent of a role `by_role` does not name trains nothing (warned of once per role). Per role,
+  `kl: {to, coef}` adds `-coef * (logprob - to's logprob)` to every action token of its rows, the reverse KL to a
+  frozen policy, scored as `reverse_kl` scores its teacher's; and `share` holds the role's share of the advantage mass
+  its policy's rows of the entry carry, with a positive weight on its rows, `share / (1 - shares) * M_unshared /
+  M_role`, from the roles' decayed masses (`sum |A|` over their rows' action tokens, halving every 4 versions of their
+  policy), which move only as groups settle and are read as they were when the group's agents of the role began
+  sampling, so that the weight, blind to how long its group took to settle, keeps its estimator's signs and
+  expectation; a role's first mass starts its policy's masses over (as `running`'s warm-up ends, say). Loading refuses
+  what a role's estimator refuses, each problem under its path
+  (`environments.0.credit_options.by_role.solver.options.key`), shares that add up to 1 or more or that every role
+  sets, a share whose role's policy no named role without a share samples, and a `kl` whose `to` is no frozen policy
+  of the student's tokenizer; `lock.json` records each role's estimator in a record of its own (`level: role`). Each
+  group logs `credit/role_mass/<role>` (summed over the step's groups), `credit/role_weight/<role>` and
+  `credit/role_kl/<role>`; and each step of a run with an entry under `roles` logs, by the role of each row's agent,
+  its share of the advantage mass the step sends over every entry's rows (`roles/<role>/mass_share`), the mean
+  `|log r|` of its importance ratios, the share of them outside `[0.5, 2]` and the sampler's entropy, per policy in
+  lockstep and on independent clocks alike. The composite's state, which each full checkpoint saves, holds each role's
+  estimator's and the masses. An entry of groups of one under `roles` is not warned of ([Credit each role of a tree
+  apart](docs/how-to/train-and-eval.md#credit-each-role-of-a-tree-apart-experimental)). `roles` is now one of core's
+  names: a package that registered an estimator under it must rename it.
+- **A group's view over some roles (experimental): `CreditGroup.only(roles=[...])`.** The group's agents of those roles
+  and their rows, the very rows, every member kept in its order: what `roles` hands each role's estimator, and what an
+  estimator of your own may credit a part of a group with ([Write a credit
+  estimator](docs/extending/credit-estimators.md)).
+- **Credit for groups of one rollout (experimental): `credit: running`.** Under the group baselines a group of one
+  rollout centers its root on its own reward, so the root never trains. `running` credits each scored agent of such
+  groups against decayed statistics of the entry's groups that settled before the agent began sampling, as REINFORCE++
+  does with the statistics of a batch: `clip((reward - baseline) / scale, -clip, clip)`, the baseline its stratum's
+  decayed mean reward (its task's values of the `strata` columns, such as a Harbor task's index fields) shrunk toward
+  its parent stratum's (`shrink`), the scale a decayed root mean square of the residuals, at least 0.1, both read as
+  they were when the agent's policy reached the version the agent sampled at, and a negative reward never above 0
+  (`cap_penalties`). Each role of each policy has statistics of its own. A sample counts at full weight when its group
+  settles, and its weight halves every `half_life` versions of its policy; `priors` seed the statistics, inline or from
+  a YAML or JSON file relative to the config file, and without them agents train at 0 until 32 samples settled. The
+  statistics reach back as far as the entry's rows may be old, so `running` needs a staleness bound
+  (`train.max_staleness`, or the entry's), and a config without one is refused. They are the estimator's state, which
+  each full checkpoint saves with the groups it keeps: the oldest statistics a read may need and the settles since. The
+  step logs `credit/running/*`, and an entry of groups of one under `running` is not warned of ([Credit groups of one
+  rollout](docs/how-to/train-and-eval.md#credit-groups-of-one-rollout-experimental)). `running` is now one of core's
+  names: a package that registered an estimator under it must rename it.
+- **What a credit estimator sees (experimental).** Each row's `TrainingSample.version`: the version of its policy it
+  was sampled at, the oldest its own model calls sampled, whatever `train.stale_filter` is, or its rollout's when one
+  of them recorded none. `CreditGroup.columns`: the task's own columns, as text, such as a Harbor task's index fields.
+  `CreditSetup.max_staleness`: how many of its own versions old each policy's rows of the entry may be and still train.
+  And `credits_single_members`, a class flag (False on `CreditEstimatorBase`): an estimator that can give a group of
+  one member advantages of its own sets it, and the warning that an entry's groups of one rollout train nothing leaves
+  out the entries it credits ([Write a credit estimator](docs/extending/credit-estimators.md)).
+- **A check of a Tinker service that two LoRA adapters share (experimental).**
+  `platoon.testing.check_shared_service(url, base_model=...)` opens two LoRA adapters of one base model on a live
+  service, each in a Tinker session of its own as a run opens each policy's, and checks what two trained policies on
+  one service ask of it, RFC 0021's U1 to U4: each adapter steps with its own optimizer and learning rate, keeps its
+  gradients when both step together, and leaves the other's weights as they were, also when both steps are in flight
+  (`U1`); the samplers of their sampler saves under one name and the samplers they publish serve each adapter's own
+  weights (`U2`); one session's end, as the Tinker SDK ends a session after a fatal error, ends it and leaves the other
+  sessions' models, which still read, step and save, and their samplers (`U3`); and an adapter saved with its
+  optimizer while the other trains reopens in a session of its own with its weights and its optimizer's state, which a
+  step with no gradient shows by its momentum (`U4`). It raises one `AssertionError` that names every check the
+  service fails, with what it saw, and lists as not run the checks after one that raised an error, since the SDK ends
+  the session of a call that fails. It ends every session it opened, and needs the SDK's telemetry, which sends the
+  session-end event ([Check a shared Tinker service](docs/how-to/test-extensions.md#check-a-shared-tinker-service)).
+  The training how-to, in
+  [Train several policies in lockstep](docs/how-to/train-and-eval.md#train-several-policies-in-lockstep-experimental),
+  and the two-agent lockstep example ask for it before two adapters train on one service.
+
+- **A TOML harness spec runs under an episode program of your own, as its episode's root.** An entry whose harness
+  is a TOML spec (a CLI agent such as `openhands` or `mini-swe-agent`) ran it directly, and a config that named any
+  other program than `single` for it did not load. Under a program of the entry's own, the spec is now the root of the
+  program's episode (`platoon.harness.spec_episode`): `ep.run(options=...)` launches the entry's spec once, with the
+  options the program chooses in place of the entry's `harness_options`, which the spec checks (options it does not
+  take end the rollout as a `harness_config` error); `ep.grade()` grades it with the spec's own failure rules, as
+  `single` does; and `ep.options`, `ep.judge_endpoint()`, finalizers, `ep.snapshot()` and `ep.draw` work as for a
+  function harness. `run()` may name only the entry's spec, whose toolchain and sandbox needs are prepared before the
+  session opens, and takes no `goal`. A program can so run each rollout of a group at its own settings, such as a
+  reasoning effort ([Programs over a TOML spec](docs/tutorials/programs.md#programs-over-a-toml-spec)). Under
+  `single` a spec runs as before, and `gym` and `platoon-harness`, which run function harnesses only, still refuse a
+  spec when the config loads. A spec on a task table loads under a program of your own, which may set its outcome.
+  This builds the roots of RFC 0022's M17 for an entry's own spec.
+- **A request's reasoning effort reaches the chat template: `chat_template_kwargs.reasoning_effort`.** The gateway
+  forwarded only `enable_thinking` and `preserve_thinking` from a request's `chat_template_kwargs`, so one policy
+  sampled every call at its renderer's `reasoning_effort`. It now forwards `reasoning_effort` too, as a string, to a
+  renderer whose `build_generation_prompt` takes it: platoon's chat-template renderer, and its aliases, render that
+  call with it in place of their own setting; a renderer that takes none ignores it, and the gateway logs that. A
+  top-level `reasoning_effort`, which clients send unasked, still means only `"none"` (thinking off).
+- **`openhands` takes a reasoning effort: its option `reasoning_effort`.** Other than `default`, it is sent with each
+  of the agent's model calls, its condensations' included, as `chat_template_kwargs.reasoning_effort` (the SDK's own
+  `reasoning_effort` is sent only for models the SDK knows). The spec is `openhands@1.54.0.post2`; its launch gains
+  `--reasoning-effort`, and its defaults run as before.
+
+### Changes
+
+- A pydantic model that is the options schema of a task sampler, a group admission rule, a credit estimator or a
+  program now refuses a key of the options it does not take as a config section's unknown key is refused, with a
+  did-you-mean, unless the model keeps such keys (`extra="allow"`). Under pydantic's default (`extra="ignore"`) the key
+  was dropped without a word, so a misspelled option loaded and its default ran; a model that forbids extra keys
+  (`extra="forbid"`) gave pydantic's `Extra inputs are not permitted`. A nested model keeps pydantic's own rules.
+- `platoon.testing.run_episode` resolves its program before anything runs: a program that does not resolve raises, as
+  a config that names it fails when it loads, where the episode ended as an `error` outcome.
+- `platoon train`, `eval` and `rollout` with `--prepare` refuse what only the whole config shows (a task sampler's, an
+  admission rule's or a credit estimator's options and checks, and now a program's check) before the prepare makes
+  anything, where they found it once the prepare had ended ready: they resolve the config's components first.
+- A frozen policy that an entry's `credit_options` names at any depth, such as the policy of a role's KL term under
+  `credit: roles` (`by_role.<role>.kl.to`), is no longer warned of as a policy the run opens and never uses; only the
+  options' top level was read.
+- An options schema's refusal that begins with a dotted path below one of its fields is reported under that path
+  (`credit_options.by_role.solver.share: ...`), where it was reported under the options with the path in its text.
+
+### Fixes
+
+- A config class, or a component's options schema that is a dataclass, whose field is an enum or a path (a
+  `pathlib.Path`, or another `os.PathLike` class) now gets the member or the path a config's value names, which
+  validation accepted for the field, where it got the value as written (the string `"slow"`, not `Mode.SLOW`).
+  `lock.json`, and a task sampler's sampling fingerprint, record such an option as its value or its text, where
+  writing `lock.json` failed with `TypeError: Object of type PosixPath is not JSON serializable` before the run
+  started. No config class of platoon's has such a field.
+- **A harness in a task sandbox can no longer mint a `judge` agent.** The gateway refuses the `judge` calls of such a
+  harness, since code the policy runs in the sandbox can read its agent key, but `POST /v1/platoon/agents {"role":
+  "judge"}` minted it a judge agent. That agent's ordinary policy calls sampled the judge's policy (a frozen judge,
+  where `agents.roles` binds one) in a subtree that never trains, and an evaluation counted them as judge calls. The
+  gateway now answers that request with a permission error (HTTP 403) and mints nothing, also for the agents minted
+  under such a harness, whatever `inference.judges` says: with judges off, this refusal is no longer counted as a
+  refused judge and no longer stops an evaluation with exit 78, as for the harness's `judge` calls. A harness on the
+  rollout host still mints judge agents, and a program's judge (`EpisodeContext.judge_endpoint`) is unaffected: a
+  harness that needs a judge runs on the rollout host, or its program opens the judge.
+
+### Install and upgrade
+
+```bash
+pip install -U 'platoon[tinker,ors]>=0.7,<0.8'
+# with the TextCraft extension, name it too:
+pip install -U 'platoon[tinker,ors]>=0.7,<0.8' 'platoon-textcraft[platoon]'
+# with platoon-harness, for teams of agents:
+pip install -U 'platoon[tinker,ors,platoon-harness]>=0.7,<0.8'
+```
+
+- **To upgrade a project that pins one minor release**, move its range to 0.7, such as `platoon[tinker,ors]>=0.7,<0.8`.
+  Platoon 0.7 refuses the components of an installed extension whose requirement on platoon excludes it, such as
+  `platoon>=0.6,<0.7`, with an error that names both versions, until a release of the extension admits 0.7;
+  meanwhile, `PLATOON_IGNORE_EXTENSION_REQUIREMENTS=1` loads them anyway
+  ([Compatibility and provenance](docs/extending/index.md#compatibility-and-provenance)).
+- **The `platoon-harness` extra now requires `platoon-harness>=0.2,<0.3`**, enabling in-environment team sessions
+  inside task sandboxes (RFC 0082 & RFC 0083). Upgrade `platoon-harness` alongside `platoon`.
+- **The TextCraft extension's release for platoon 0.7 is `platoon-textcraft` 0.6.0**, whose `platoon` extra requires
+  `platoon[ors]>=0.7,<0.8`. The release for platoon 0.6 stays 0.5.0: there, keep the extension within 0.5
+  (`platoon-textcraft>=0.5,<0.6`). Upgrade the two together, as above
+  ([The TextCraft extension](docs/getting-started/install.md#the-textcraft-extension)).
+
+## 0.6.1 (2026-11-28)
+
+### New features
+
+- **The enroot provider supports `rootfs_layout: fuse-overlay` and `rootfs_templates` (hpc-sandbox 0.7).**
+  `enroot_options()` now passes `rootfs_layout` through, and `EnrootProvider.rootfs_layout_refusal()` validates the
+  layout, `rootfs_templates` conflict, and `fuse-overlayfs`/`fusermount3` tools when listing Harbor tasks, matching
+  `SingularityProvider`. The `hpc` extra now requires `hpc-sandbox>=0.7.0,<0.8` ([Sandboxes and
+  Harbor](docs/how-to/sandboxes-and-harbor.md#the-singularity-providers-root-filesystem)).
+
+## 0.6.0 (2026-11-13)
+
+### New features
+
+- **Train a team of agents that platoon-harness runs** (experimental). The harness and episode program
+  `platoon-harness` run a team of agents, such as pi and OpenHands agents that message each other and spawn agents of
+  their own, as one platoon episode: each agent calls the policy on a platoon agent of its own, so each agent's calls
+  train on a trajectory of its own. An entry names both, with its team file (or a trusted `module:attr`) in
+  `harness_options.team`. A role may train on a producer's rows, such as platoon-harness's `propagate`, each span of an
+  agent on its own row (`harness_options.rewards`, with `credit: keyed`), and the program refuses at load what the
+  entry and its team decide. Install the new `platoon-harness` extra (`platoon-harness>=0.1,<0.2`); without it, both
+  stay listed, and naming them fails with the install command. `recipes/teams` runs the RAO recipe's recursive arm as a
+  team, and a mesh of peers ([Train a team of agents](docs/how-to/teams.md)).
+- **A program can refuse an entry when the config loads.** `@pt.program(name, check=fn)` runs `fn(options, ctx)` for
+  each entry that names the program and each phase the command runs, and a `ValueError` it raises is a configuration
+  error that names the entry and the phase (`environments.0.program (train): ...`): `platoon train`, `eval`, `rollout`
+  and `config validate` exit 78 before anything runs, where the program would otherwise fail every rollout once
+  training had started. `pt.CheckContext` holds the entry as the phase runs it, the phase and the entry's rollout
+  config; `options` is the empty mapping until programs declare options (RFC 0016, section 3)
+  ([Episode programs](docs/tutorials/programs.md#reference)).
+- **The gateway can hold a function harness to its step budget.** `@pt.harness(name, budget_enforcement="gateway")` does
+  for a function harness what `[budget] enforce = "gateway"` does for a spec, for one that cannot honour `ctx.budget`
+  itself, such as one that runs another agent program over HTTP: once `out_of_steps` holds for one of its agents (its
+  `max_steps`, which the agents it mints share, or its `ctx.budget`, which its spawned children draw on under
+  `agents.budget: linear`), the gateway answers that agent's `policy` calls with the budget stop, whose call id starts
+  with `platoon-budget-`, unsampled and unrecorded, and a run that completes after the gateway stopped a call its cap
+  bounds, its own or one of an agent it minted, is graded `limit` with reason `budget`. A rollout that sets no step
+  budget is refused with a `harness_config` error, as a spec's is, rather than run unbounded. `aux` and `judge` calls
+  stay outside the budget, a harness that declares nothing is unchanged, and `platoon harness show` says who enforces
+  the budget (RFC 0009, option A) ([Budgets](docs/tutorials/function-harness.md#budgets)).
+- **A function harness's file options load beside the config.** `@pt.harness(name, path_options=("rubric",))` names
+  the options that hold paths of files the harness reads, as a service's `path_options` do: a relative one that a
+  config file gives in `harness_options` or `eval_overrides.harness_options` is made absolute against that file's
+  directory when the config loads, and one that names nothing there is a configuration error, so a config runs the
+  same from any directory. A value that is no local path stays as written, and so does a reference to a Python object
+  (`module:attr`), which such an option may hold in place of a file (RFC 0016, section 1)
+  ([Configs](docs/how-to/configs.md)).
+- **Each training row names the model calls it trains.** `TrainingSample.calls` (experimental) holds, for each call
+  whose sampled tokens a row trains on, its id (its step's `completion_id`) and the target tokens `[start, end)` they
+  fill, so that a credit estimator can give each call of a row an advantage of its own; kept groups keep them across
+  a resume. `keyed` reads them for an agent whose trajectory names spans (below) (RFC 0021) ([Write a credit
+  estimator](docs/extending/credit-estimators.md)).
+- **Each span of an agent can train on its own reward (experimental).** A program may name spans of an agent's
+  trajectory in its misc, `misc["spans"]`: a list of `{"calls": [...], "reward": ...}`, each some of the agent's model
+  calls, by their steps' `completion_id`, with a reward of its own on the scale of the agent's, or null when none
+  reached it. `credit: keyed` keeps its baseline over the agents' own rewards and trains each call of a scored span on
+  that span's reward less its agent's baseline shared equally by the agent's scored spans, and every other call of the
+  agent on nothing, which `credit/keyed/unscored_tokens` counts; an agent that names no spans trains as before. `keyed`
+  also logs `credit/token_advantage/abs_avg`, the mean absolute advantage of a group's action tokens, the size of what
+  they train with, which `credit/agent_advantage/abs_avg` no longer says once spans cut an agent's credit. An estimator
+  says whether it reads spans (`reads_spans`, experimental, beside `AgentRun.spans` and `Span`), and a training group
+  whose agents name spans stops the run under any credit that does not read them, `group` and an entry without `credit`
+  included, which would train every call on the agent's reward, while an evaluation's group, which trains nothing, runs;
+  `check_credit_estimator` gives an estimator that reads them agents that name spans (RFC 0021) ([Write a credit
+  estimator](docs/extending/credit-estimators.md)).
+- **The trajectory viewer renders any harness's tool use.** A step whose misc holds `tool_results` (each with its
+  `name`, `tool_call_id`, `outcome`, `output` and `ref`) or `inputs` (what its harness said the agent took in before
+  the call, each with its `ref`, `from` and `text`) is labelled, in the default `auto` mode, by its tools with their
+  counts, each that ended other than `completed` and how many inputs it holds, and its details show each result
+  beside the arguments of its tool call, and each input. A step with OpenHands events renders as before, and the
+  `platoon-harness` harness fills both fields from its sessions' records
+  ([Trajectory visualization](platoon/visualization/README.md#tool-use-rendering)).
+
+### Fixes
+
+- A spec with `[budget] enforce = "gateway"` whose root completes after the gateway stopped an agent it minted over
+  HTTP, at the cap the two share, is graded with reason `budget`, as one whose own call was stopped is. Only the
+  root's own stops counted.
+- An evaluation in a run that trains several policies runs its groups. Every one failed, refused for having no credit
+  estimator: a training group needs one to tell each row's policy, but an evaluation trains nothing and never has one.
+- The TextCraft extension's tools (`platoon-textcraft`) name the JSON type of each parameter in their schemas, which a
+  model is shown: an object for `craft`'s `ingredients`, and an array for its `target` and for `get_info`'s `items`.
+  These named none, so with a model whose tool calls write every value as text, such as Qwen3.5's XML calls, a
+  tool-call parser that types each value by its schema, such as the chat-template renderer's `qwen3_coder`, left these
+  as text: `craft` refused every call, and `get_info` answered for each character of its list. The game still takes
+  any value and checks it with the same messages.
+
+### Removed
+
+- **Breaking: the forms that platoon 0.5.0 deprecated are gone.** Each fails with a message that names what replaces it
+  and says that platoon 0.6.0 removed it, such as `platoon.train.tinker.rl: platoon 0.6.0 removed it; use
+  platoon.train for PlatoonTinkerRLTrainer and Watchdog, ...`
+  ([Troubleshooting](docs/how-to/troubleshooting.md)). Each form, with what replaces it:
+  - the module paths that platoon 0.5.0 moved out of `platoon.train.tinker`, and the names that it and its old packages
+    `.workers` and `.workflows` exported, whose import raises an `ImportError`, as does a config's `module:attr` that
+    names one: their new modules, which [docs/training-code.md](docs/training-code.md) maps.
+    `platoon.train.tinker`'s names (`PlatoonTinkerRLTrainer`, `Watchdog`, the config classes, the batch
+    transforms): `platoon.train`; `.rl`: `platoon.train`, and the modules of `platoon.train.trainer`, `.policy`,
+    `.step`, `.dispatch`, `.checkpoints` and `.evaluation`; `.config_defs`, `.dataset_order`, `.task_records`:
+    `platoon.train.config_defs`, `.dataset_order`, `.task_records`; `.batch_transforms`, `.staleness`, `.censoring`:
+    `platoon.train.step.batch_transforms`, `.staleness`, `.metrics`; `.dispatcher`, `.permits`:
+    `platoon.train.dispatch.dispatcher` (and `platoon.train.checkpoints.dispatch_state`),
+    `platoon.train.dispatch.permits`; `.kept_groups`, `.checkpoint_pruning`, `.evaluation_record`:
+    `platoon.train.checkpoints.kept_groups`, `.pruning`, `platoon.train.evaluation.record`; `.workflows`,
+    `.workflows.group_rollout_workflow`: `platoon.train.workflow`; `.workflows.base`: `platoon.train.workflow.protocol`;
+    `.start_limit`: `platoon.train.workflow.start_limit`; `.workers` and its modules: `platoon.train.workers` and its
+    modules; `.worker_env`: `platoon.train.workers.env`. `platoon.train.tinker` keeps the policy client (`proxy`), its
+    renderers, `key_refusal` and `rollout_metrics`;
+  - `python -m platoon.train.tinker.train` and `python -m platoon.train.tinker.workers.entrypoint`, which exit 78:
+    `python -m platoon.train.launch` and `python -m platoon.train.workers.entrypoint`;
+  - a `GroupRolloutWorkflow` subclass that defines `_admit_group` or `_admission_semaphore`, which the workflow has not
+    called since 0.5.0, and which is now a `TypeError` when the class is defined, rather than a warning:
+    `_enter_startup_gate` and `_startup_semaphore`.
+
+  No config key was deprecated for removal in 0.6.0.
+
+### Install and upgrade
+
+```bash
+pip install -U 'platoon[tinker,ors]>=0.6,<0.7'
+# with the TextCraft extension, name it too:
+pip install -U 'platoon[tinker,ors]>=0.6,<0.7' 'platoon-textcraft[platoon]'
+# with platoon-harness, for teams of agents:
+pip install -U 'platoon[tinker,ors,platoon-harness]>=0.6,<0.7'
+```
+
+- **To upgrade a project that pins one minor release**, move its range to 0.6, such as `platoon[tinker,ors]>=0.6,<0.7`.
+  Platoon 0.6 refuses the components of an installed extension whose requirement on platoon excludes it, such as
+  `platoon>=0.5,<0.6`, with an error that names both versions, until a release of the extension admits 0.6;
+  meanwhile, `PLATOON_IGNORE_EXTENSION_REQUIREMENTS=1` loads them anyway
+  ([Compatibility and provenance](docs/extending/index.md#compatibility-and-provenance)).
+- **Replace what 0.6.0 removed** (above): import from the new module paths, which platoon 0.5.0 already offered beside
+  the old ones, and rename a workflow's override of `_admit_group` or `_admission_semaphore`. Code that ran on 0.5
+  without a `PlatoonDeprecationWarning` used none of them.
+- **The TextCraft extension's release for platoon 0.6 is `platoon-textcraft` 0.5.0**, whose `platoon` extra requires
+  `platoon[ors]>=0.6,<0.7`. It carries the fix to its tools' parameter types (Fixes, above). The release for platoon
+  0.5 stays 0.4.0: there, keep the extension within 0.4 (`platoon-textcraft>=0.4,<0.5`), since platoon 0.5 refuses the
+  components of 0.5.0, also when it is installed without its extra. An upgrade of platoon alone leaves 0.4.0
+  installed, which pip does not flag and platoon 0.6 refuses: upgrade the two together, as above
+  ([The TextCraft extension](docs/getting-started/install.md#the-textcraft-extension)).
 
 ## 0.5.0 (2026-10-29)
 

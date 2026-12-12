@@ -169,9 +169,11 @@ def _record_worker_telemetry(workflow: "GroupRolloutWorkflow", outcome: WorkerOu
             # was killed for hanging.
             record_worker_cell_guard(workflow.stats_scope, outcome.diag)
         workflow.tracker.scalar(**scalars)
+        host_part = f" host={outcome.worker_host}" if outcome.worker_host else ""
         logger.info(
-            "rollout worker %s pid=%s disposition=%s rc=%s launch=%.1fs wall=%.1fs log=%s",
+            "rollout worker %s%s pid=%s disposition=%s rc=%s launch=%.1fs wall=%.1fs log=%s",
             outcome.request_id,
+            host_part,
             outcome.worker_pid,
             outcome.disposition,
             outcome.returncode,

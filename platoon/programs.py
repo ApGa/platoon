@@ -13,6 +13,10 @@ async def solve_then_check(ep: pt.EpisodeContext) -> pt.Outcome:
     ep.add_finalizer(my_reward_shaping)              # runs on the built TrajectoryCollection
     return await ep.grade()
 ```
+
+A program may declare options (``@pt.program(name, options=Schema)``), which an environment sets next to it, in
+``program_options``, and the program reads parsed, as ``ep.options``; and a ``check`` that refuses, when the config
+loads, an entry it cannot serve (RFC 0016, :mod:`platoon.options`).
 """
 
 from __future__ import annotations
@@ -25,9 +29,10 @@ import threading
 import types
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol, TypeVar
 
 from platoon import extensions
+from platoon.utils.judges import JUDGING_ROLES
 
 if TYPE_CHECKING:
     from importlib.metadata import EntryPoint
@@ -38,6 +43,7 @@ if TYPE_CHECKING:
     from platoon.harness.agent import AgentResult, ModelEndpoint
     from platoon.harness.inline import InlineRuntime
     from platoon.harness.verify import SubagentBehaviorJudge
+    from platoon.options import CheckContext
     from platoon.task import Task
     from platoon.train.components import EnvironmentRoute
     from platoon.trajectory import TrajectoryCollection
@@ -51,6 +57,14 @@ SNAPSHOT_REASON = "snapshot"
 # config's ``extra``, when its trainer asks for draw provenance.  It is platoon's: a config's own ``extra`` leaves it
 # out.
 DRAW_KEY = "platoon_draw"
+
+
+def is_default_program(ref: str | None) -> bool:
+    """Whether a route's program is the default, ``single``, pinned or not (``single@1``): an entry whose harness is a
+    TOML spec then runs it directly, as it always did; under any other program the spec is the root of the program's
+    episode (:class:`platoon.harness.spec_episode.SpecEpisode`)."""
+
+    return (ref or DEFAULT_PROGRAM).partition("@")[0] == DEFAULT_PROGRAM
 
 
 @dataclass(frozen=True)
@@ -76,14 +90,18 @@ class DrawInfo:
 
 
 Finalizer = Callable[["TrajectoryCollection"], "Awaitable[None] | None"]
+# The type of a program's options, as ``ep.options`` gives them: ``pt.EpisodeContext[MyOptions]``.
+OptionsT = TypeVar("OptionsT", covariant=True)
 
 
-class EpisodeContext(Protocol):
+class EpisodeContext(Protocol[OptionsT]):
     """One rollout of one task, as a program sees it.
 
     ``behavior_judge`` (verifier grading of children) and ``tool_transform`` (rewrites the MCP tool listing of
     every agent, ``platoon.gateway.mcp.bind_agent_tools``) may be set before :meth:`run`.  ``root`` is the root
     agent's record (``platoon.gateway.AgentSession``: its misc, result and calls), e.g. for self-graded harnesses.
+    It is generic in the type of the program's options (``ep.options``): annotate a program that declares
+    ``options=MyOptions`` with ``ep: pt.EpisodeContext[MyOptions]``.
     """
 
     # The task the rollout works on.
@@ -108,6 +126,14 @@ class EpisodeContext(Protocol):
     # evaluation and otherwise.
     draw: DrawInfo | None
 
+    @property
+    def options(self) -> OptionsT:
+        """The program's options (``@pt.program(name, options=...)``), parsed against its schema with its defaults:
+        the entry's ``program_options``, with its ``eval_overrides.program_options`` merged over them in an
+        evaluation rollout.  An instance of a dataclass or pydantic schema, what a parser returned, or None for a
+        program that declares no options."""
+        ...
+
     async def run(
         self,
         harness: str | None = None,
@@ -115,7 +141,10 @@ class EpisodeContext(Protocol):
         goal: str | None = None,
         options: Mapping[str, Any] | None = None,
     ) -> AgentResult:
-        """Run the root agent: ``harness`` (default: the route's) on ``goal`` (default: the instruction)."""
+        """Run the root agent: ``harness`` (default: the route's) on ``goal`` (default: the instruction), with
+        ``options`` in place of the route's ``harness_options``.  When the route's harness is a TOML spec, the root
+        is that spec, launched once with ``options``: ``harness`` may only name it, ``goal`` is refused, and the
+        result says how the launch ended (:class:`platoon.harness.spec_episode.SpecEpisode`)."""
         ...
 
     async def grade(self) -> Outcome:
@@ -148,21 +177,29 @@ class EpisodeContext(Protocol):
 
 # An episode program: ``async def program(ep: EpisodeContext) -> Outcome``.
 EpisodeProgram = Callable[[EpisodeContext], Awaitable["Outcome"]]
+# A program's load-time check: ``check(options, ctx)``, which raises ``ValueError`` saying why the program cannot run
+# the entry (``ctx``: ``pt.CheckContext``).
+ProgramCheck = Callable[[Mapping[str, Any], "CheckContext"], None]
 # The attribute the decorator sets on the function it registers.
 PROGRAM_ATTRIBUTE = "__platoon_program__"
 
 
 @dataclass(frozen=True)
 class RegisteredProgram:
-    """An episode program as configs name it: ``name@version``, and its function.
+    """An episode program as configs name it: ``name@version``, its function, the role of the root agent of an
+    environment entry that runs it and names no root role of its own (``root_role``; None: ``policy``), the schema of
+    its options (``options_schema``; None: it takes none) and its load-time check (``check``; None: none).
 
     A ``module:attr`` reference to a function that ``@pt.program`` did not register resolves to a record named
-    by that reference, with no version.
+    by that reference, with no version, no root role, no options and no check.
     """
 
     name: str
     version: str
     fn: EpisodeProgram = field(repr=False, compare=False)
+    root_role: str | None = None
+    options_schema: Any = field(default=None, repr=False, compare=False)
+    check: Callable[[Any, CheckContext], None] | None = field(default=None, repr=False, compare=False)
 
     @property
     def ref(self) -> str:
@@ -174,12 +211,28 @@ class RegisteredProgram:
         """``module:qualname`` of the function."""
         return f"{self.fn.__module__}:{getattr(self.fn, '__qualname__', type(self.fn).__qualname__)}"
 
+    def parse_options(self, values: Mapping[str, Any] | None, where: str = "program_options") -> Any:
+        """``values`` parsed against the program's schema, what ``ep.options`` gives: an instance of a dataclass or
+        pydantic schema, a parser's result, or None for a program that declares no options.  A
+        :class:`~platoon.utils.config.ConfigError` (a ``ValueError``) with every problem, each under ``where``."""
+
+        from platoon.options import schema_options
+
+        return schema_options(self.options_schema, name=f"program {self.ref}").parse(values, where)
+
 
 _lock = threading.Lock()
 _programs: dict[str, RegisteredProgram] = {}
 
 
-def program(name: str, *, version: str = "1") -> Callable[[EpisodeProgram], EpisodeProgram]:
+def program(
+    name: str,
+    *,
+    version: str = "1",
+    root_role: str | None = None,
+    options: Any = None,
+    check: Callable[[Any, CheckContext], None] | None = None,
+) -> Callable[[EpisodeProgram], EpisodeProgram]:
     """Register the decorated ``async def fn(ep: EpisodeContext) -> Outcome`` as episode program ``name@version``.
 
     An environment config runs it with ``program: name`` (or ``name@version`` when several versions are
@@ -187,16 +240,60 @@ def program(name: str, *, version: str = "1") -> Callable[[EpisodeProgram], Epis
     ``package`` imports its module.  The name follows platoon's naming rule (``<owner>-<name>``, lower case;
     ``platoon-*``, ``single`` and ``gym`` are core's).  Registering the same function again (a re-imported module)
     is allowed; another function under a registered ``name@version`` is an error.
+
+    ``root_role`` (experimental) is the role the root agent of the program's episodes takes when its environment
+    entry names none (``agents.root_role``): the role, and so the policy (``agents.roles.<role>.policy``) and the
+    tools, of the agent ``ep.run()`` runs.  Without one the root's role is ``policy``.  The config still binds each
+    role to its policy: a program names a role, never a policy.  No root takes ``verifier`` or ``judge``, the roles of
+    the agents platoon opens to judge others.
+
+    ``options`` is the schema of the program's options, which an environments entry sets next to ``program``, in
+    ``program_options`` (and in ``eval_overrides.program_options`` for its evaluation rollouts), and which the program
+    reads parsed, with their defaults, as ``ep.options``: a dataclass (each unknown key refused with a did-you-mean,
+    each wrong type with its path; an enum or a path field is built as its class), a pydantic model (an unknown key
+    refused with a did-you-mean too, unless the model keeps such keys, ``extra="allow"``), or a function that takes
+    the options' mapping, returns them parsed and raises ``ValueError``.  Without one the program takes no options,
+    and an entry that sets some for it is refused.  ``platoon program show`` lists a schema's options, each with the
+    description that a pydantic field's ``description``, or a dataclass field's ``metadata["description"]``, gives.
+
+    ``check`` is a plain function ``check(options, ctx)``, not an ``async def``, which refuses an entry the program
+    cannot serve by raising ``ValueError``: it runs when a training or an evaluation config loads, in
+    ``platoon config validate`` and before ``train``, ``eval`` or ``rollout`` runs anything (their ``--prepare``
+    included), once for each entry that runs the program and each phase the command runs, with that phase's options
+    parsed and a ``pt.CheckContext`` (the entry, the phase and its rollout config); a refusal is a configuration error
+    (exit 78) that names the entry, the program and the phase.  A file of environments alone, and ``platoon prepare``,
+    check the options but run no check: they give no run's rollout settings for it to read.
     """
 
     extensions.check_name(name, what="program")
     version = extensions.check_version(version, what=f"program {name!r}")
+    if root_role is not None and (not isinstance(root_role, str) or not root_role):
+        raise ValueError(f"@program({name!r}): root_role must be a role name, a non-empty string, got {root_role!r}")
+    if root_role in JUDGING_ROLES:
+        raise ValueError(
+            f"@program({name!r}): root_role {root_role!r} is the role of agents platoon opens to judge others, which "
+            "never train, so no root takes it: give the program's roots a role of their own"
+        )
+    if options is not None and not callable(options):
+        raise TypeError(
+            f"@program({name!r}): options must be a schema (a dataclass, a pydantic model, or a function of the "
+            f"options' mapping that returns them parsed), got {options!r}"
+        )
+    if check is not None and not callable(check):
+        raise TypeError(f"@program({name!r}): check must be a function check(options, ctx), got {check!r}")
+    if inspect.iscoroutinefunction(check):
+        raise TypeError(
+            f"@program({name!r}): check must be a plain function check(options, ctx), not an async def: it runs when "
+            f"the config loads, where nothing awaits it, got {check!r}"
+        )
 
     def decorate(fn: EpisodeProgram) -> EpisodeProgram:
         if not inspect.iscoroutinefunction(fn):
             raise TypeError(f"@program({name!r}) needs an async function, got {fn!r}")
         extensions.check_registration("program", name, module=getattr(fn, "__module__", None))
-        record = RegisteredProgram(name=name, version=version, fn=fn)
+        record = RegisteredProgram(
+            name=name, version=version, fn=fn, root_role=root_role, options_schema=options, check=check
+        )
         register_program(record)
         setattr(fn, PROGRAM_ATTRIBUTE, record)
         return fn
@@ -228,8 +325,9 @@ def registered_programs() -> list[RegisteredProgram]:
         return [_programs[ref] for ref in sorted(_programs)]
 
 
-# Modules whose import registers built-in programs besides ``single``.
-BUILTIN_PROGRAM_MODULES = ("platoon.gym",)
+# Modules whose import registers built-in programs besides ``single``.  Each is imported with no ``try``, so none may
+# import an optional dependency when it is imported.
+BUILTIN_PROGRAM_MODULES = ("platoon.gym", "platoon.harness.builtin.platoon_harness")
 
 
 @functools.cache
@@ -239,7 +337,7 @@ def _import_builtin_programs() -> None:
 
 
 def builtin_programs() -> list[RegisteredProgram]:
-    """Core's programs (``single``, ``gym``)."""
+    """Core's programs (``single``, ``gym``, ``platoon-harness``)."""
 
     _import_builtin_programs()
     return [record for record in registered_programs() if extensions.is_core_module(record.fn.__module__)]
@@ -249,10 +347,10 @@ def resolve_program(ref: str) -> RegisteredProgram:
     """The program ``ref`` names: ``name[@version]``, or ``module:attr`` (imported, which also registers the
     module's decorators).
 
-    A name is core's (``single``, ``gym``), an installed ``platoon.programs`` entry point's (loaded the first time
-    it is named, after its compatibility check), or one a ``package`` module registered.  A bare name must have a
-    single registered version.  Raises :class:`~platoon.extensions.ExtensionError` (a ``ValueError``) when
-    nothing, or more than one program, matches.
+    A name is core's (``single``, ``gym``, ``platoon-harness``), an installed ``platoon.programs`` entry point's
+    (loaded the first time it is named, after its compatibility check), or one a ``package`` module registered.  A bare
+    name must have a single registered version.  Raises :class:`~platoon.extensions.ExtensionError` (a
+    ``ValueError``) when nothing, or more than one program, matches.
     """
 
     if ":" in ref:
@@ -340,7 +438,8 @@ async def single(ep: EpisodeContext) -> Outcome:
 
 
 class Episode:
-    """The :class:`EpisodeContext` ``harness_rollout`` gives a program, over an inline runtime."""
+    """The :class:`EpisodeContext` ``harness_rollout`` gives a program, over an inline runtime; ``options`` are the
+    program's, parsed from the route's ``program_options`` (:meth:`RegisteredProgram.parse_options`)."""
 
     def __init__(
         self,
@@ -358,6 +457,7 @@ class Episode:
         self.route = route
         self.runtime = runtime
         self.root = root
+        self.options: Any = None  # set by the rollout before the program runs
         self.behavior_judge: SubagentBehaviorJudge | None = None
         self.tool_transform: Callable[..., Any] | None = None
         self.root_result: AgentResult | None = None
@@ -383,7 +483,10 @@ class Episode:
             raise ValueError("No harness to run: the route names none and run() got none")
         resolved = get_harness(ref)
         if not isinstance(resolved, FunctionHarness):
-            raise TypeError(f"EpisodeContext.run runs function harnesses; {resolved.ref} is a TOML spec")
+            raise TypeError(
+                f"EpisodeContext.run runs a function harness here; {resolved.ref} is a TOML spec, which runs as the "
+                "root of an entry whose harness it is"
+            )
         self.harness_ref = resolved.ref
         self.runtime.behavior_judge = self.behavior_judge
         self.runtime.tool_transform = self.tool_transform
@@ -401,8 +504,10 @@ class Episode:
 
     async def grade(self) -> Outcome:
         """Grade the session with the root run's failure taxonomy (``platoon.harness.inline.failure_outcome``)."""
-        from platoon.harness.inline import failure_outcome, grade_session
+        from platoon.harness.inline import failure_outcome, grade_session, truncation_outcome
 
+        if getattr(self.root, "truncation_stopped", False):
+            return truncation_outcome()
         reason = None
         if self.root_result is not None:
             failed, reason = failure_outcome(
@@ -412,6 +517,7 @@ class Episode:
                 harness_ref=self.harness_ref or "harness",
                 on_harness_exit=self.route.on_harness_exit,
                 gateway_errors=self.root.gateway_errors,
+                budget_exhausted=self.root.budget_exhausted,
             )
             if failed is not None:
                 return failed
@@ -461,12 +567,14 @@ __all__ = [
     "EpisodeProgram",
     "Finalizer",
     "PROGRAM_ATTRIBUTE",
+    "ProgramCheck",
     "RegisteredProgram",
     "SNAPSHOT_REASON",
     "accept_entry_point",
     "available_programs",
     "builtin_programs",
     "get_program",
+    "is_default_program",
     "program",
     "program_of",
     "register_program",

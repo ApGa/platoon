@@ -304,7 +304,7 @@
       "cpu_saturation": "timing",
       "groups_in_flight_max": 2.0,
       "groups_in_flight_mean": "timing",
-      "permits_held_mean": [0.5759364253344117, 2.6842470083097085],
+      "permits_held_mean": [2.2479216828804405, 3.903286248631617],
       "rollouts_in_flight_configured": 4.0,
       "rollouts_in_flight_max": 4.0,
       "rollouts_in_flight_mean": "timing",

@@ -249,6 +249,9 @@ class _OutcomeFields:
         grade_reason = metadata.get(GRADE_REASON_KEY)
         if grade_reason is not None:
             summary[GRADE_REASON_KEY] = grade_reason  # the grader's own reason, when the rollout reports another
+        for egress_key in ("egress", "verifier_egress"):
+            if isinstance(metadata.get(egress_key), Mapping):
+                summary[egress_key] = dict(metadata[egress_key])
         if outcome.status == "scored":
             if outcome.reward is None:
                 raise ValueError("A scored outcome must carry a reward")

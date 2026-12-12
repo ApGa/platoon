@@ -24,6 +24,7 @@ from typing import Any, ClassVar, Generic, Literal, TypeVar, cast, get_args
 from platoon.config_defs import InferenceParams, RolloutConfig
 from platoon.deprecations import removed_hint
 from platoon.task import Task
+from platoon.utils.judges import JUDGING_ROLES
 
 logger = logging.getLogger(__name__)
 
@@ -136,8 +137,14 @@ class HarnessExitPolicy:
 
 @dataclass
 class AgentTreeConfig:
-    """How function harnesses' subagents (``ctx.agents.spawn``) run in one environment."""
+    """How one environment's agents run: the role of its root agent, and how function harnesses' subagents
+    (``ctx.agents.spawn``) run."""
 
+    # The role of the entry's root agent (experimental; None: the one its program declares, else ``policy``), which
+    # chooses the policy it samples, its role's in the run's ``agents.roles`` (else ``agents.policy``), and the tools
+    # it may call. A root of the role ``policy`` samples ``agents.policy`` whatever ``agents.roles`` says. No root takes
+    # ``verifier`` or ``judge``, the roles of the agents platoon opens to judge others.
+    root_role: str | None = None
     # Deepest level of the policy tree, the root being 0 (None: unlimited). Verifiers do not count against it: the
     # verifier of a child at ``max_depth`` runs one level below it and may delegate once more, so with
     # ``child_grading: verifier`` the tree reaches ``max_depth + 2`` (``platoon.harness.budget``).
@@ -160,6 +167,16 @@ class AgentTreeConfig:
     child_timeout_s: float | None = None
 
     def __post_init__(self) -> None:
+        if self.root_role is not None and (not isinstance(self.root_role, str) or not self.root_role):
+            raise ValueError(
+                f"agents.root_role must be a role name, a non-empty string, or null; got {self.root_role!r}"
+            )
+        if self.root_role in JUDGING_ROLES:
+            raise ValueError(
+                f"agents.root_role: {self.root_role!r} is the role of agents platoon opens to judge others, which "
+                "never train, so no root takes it: give the root a role of its own, and bind that role to the judge's "
+                "policy (agents.roles.<role>.policy)"
+            )
         if isinstance(self.verifier, Mapping):
             self.verifier = VerifierConfig(**self.verifier)
         elif not isinstance(self.verifier, VerifierConfig):
@@ -243,6 +260,7 @@ _ENTRY_REFUSED_KEYS = {
             "worker_binding_poll_seconds",
             "worker_unbounded_rollout_budget_seconds",
             "worker_python_env_isolation",
+            "worker_nodes",
         )
     },
 }
@@ -363,6 +381,9 @@ class EvalOverrides:
 
     # Harness options of evaluation rollouts, merged over the entry's ``harness_options``.
     harness_options: dict[str, Any] = field(default_factory=dict)
+    # Program options of evaluation rollouts, merged over the entry's ``program_options``, key by key. A named
+    # environment that sets its program may set them too, beneath these, while the entry keeps that program.
+    program_options: dict[str, Any] = field(default_factory=dict)
     # The entry's settings for its evaluation rollouts, laid over the evaluation's settings for the entry: the keys of
     # its own workflow_config (EntryWorkflowSettings), such as ``group_size`` and ``rollout_config.max_steps``. They
     # win over the phase's section (eval.workflow_config; platoon eval applies only their rollout_config, over
@@ -373,6 +394,9 @@ class EvalOverrides:
         if not isinstance(self.harness_options, Mapping):
             raise ValueError(f"eval_overrides.harness_options must be a mapping, got {self.harness_options!r}")
         self.harness_options = dict(self.harness_options)
+        if not isinstance(self.program_options, Mapping):
+            raise ValueError(f"eval_overrides.program_options must be a mapping, got {self.program_options!r}")
+        self.program_options = copy.deepcopy(dict(self.program_options))
         if problems := entry_workflow_problems(self.workflow_config, "eval_overrides.workflow_config"):
             raise ValueError("; ".join(problems))
         self.workflow_config = copy.deepcopy(dict(self.workflow_config))
@@ -507,13 +531,17 @@ class EnvironmentConfig:
     group_admission_options: dict[str, Any] = field(default_factory=dict)
     # How the entry's training groups turn rewards into advantages (experimental; null: the workflow's own credit, each
     # rollout's datums centered on the group's completed-root baseline): ``group`` (that credit, as an estimator),
-    # ``keyed`` (each agent centered on the mean reward of the group's agents of its key: task, policy, role, depth), a
-    # name the entry's ``package`` registers with ``@credit_estimator``, or ``module:Class``. Its estimator runs once
-    # per group in the trainer, never in an evaluation. A named environment cannot set it. See
-    # docs/how-to/train-and-eval.md.
+    # ``keyed`` (each agent centered on the mean reward of the group's agents of its key: task, policy, role, depth),
+    # ``reverse_kl`` (on-policy distillation from a frozen teacher), ``running`` (each agent centered on running
+    # statistics of the groups that settled before it, for groups of one rollout), ``roles`` (each agent role credited
+    # by an estimator of its own, with a share of the advantage mass per role), a name the entry's ``package``
+    # registers with ``@credit_estimator``, or ``module:Class``. Its estimator runs once per group in the trainer, never
+    # in an evaluation; a training group whose agents name spans stops the run under any credit but an estimator that
+    # reads them, such as ``keyed``. A named environment cannot set it. See docs/how-to/train-and-eval.md.
     credit: str | None = None
     # Options of the entry's credit estimator, checked against its options when the config loads (keyed's: key,
-    # leave_one_out); ``group`` takes none.
+    # leave_one_out; running's: strata, priors, ...; roles': by_role); ``group`` takes none. ``running``'s ``priors``
+    # may name a YAML or JSON file, relative to the config file that names it, also as a role's under ``roles``.
     credit_options: dict[str, Any] = field(default_factory=dict)
     # The entry's own training settings, laid over ``train.workflow_config`` for its training groups: the keys that act
     # on one group or one rollout (EntryWorkflowSettings), such as ``group_size``, ``min_successful_group_size``,
@@ -555,22 +583,48 @@ class EnvironmentConfig:
     seed: int = 0
     # The episode program (``@pt.program`` name or ``module:attr``).
     program: str = "single"
+    # The program's options, checked against the options it declares when the config loads (``platoon program show
+    # NAME`` lists them) and read by the program, parsed with its defaults, as ``ep.options``; a program that declares
+    # none takes none. A named environment that sets its program may set them too, as the lowest layer of the entry's
+    # own, while the entry keeps that program.
+    program_options: dict[str, Any] = field(default_factory=dict)
     # The harness's options: a function harness reads them as ``ctx.options``; a TOML spec checks them against its
     # ``[options]`` table and renders them into its launch (``platoon harness show NAME`` lists them).
     harness_options: dict[str, Any] = field(default_factory=dict)
-    # What evaluation rollouts change (every split but ``train``): ``{harness_options: {...}}``, merged over the
-    # entry's own, key by key.
+    # Optional override for a TOML harness spec's ``timeout_s`` ceiling (seconds): lets an entry raise or lower the
+    # harness cap (e.g. 7200 s for long-horizon science tasks on built-in ``openhands@1.54.0.post1``) without forking
+    # the spec file. ``None`` keeps the spec's own ``timeout_s``.
+    harness_timeout_s: float | None = None
+    # What evaluation rollouts change (every split but ``train``): ``{harness_options: {...}, program_options: {...}}``,
+    # merged over the entry's own, key by key, and ``workflow_config``, laid over the evaluation's settings.
     eval_overrides: EvalOverrides = field(default_factory=EvalOverrides)
     # How the function harness's subagents run.
     agents: AgentTreeConfig = field(default_factory=AgentTreeConfig)
+    # Declarative trajectory safety guard (:class:`~platoon.guards.web_guard.WebGuardConfig`): checks runtime egress
+    # proxy denials and agent tool calls for blocked hosts, reward tampering, code/repo fetching, or custom patterns.
+    web_guard: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         where = f"environment {self.name!r}" if self.name else "environment"
         if not isinstance(self.program, str) or not self.program.strip():
             raise ValueError(f"{where}: program must be a non-empty program name, got {self.program!r}")
+        if not isinstance(self.program_options, Mapping):
+            raise ValueError(f"{where}: program_options must be a mapping, got {self.program_options!r}")
+        self.program_options = copy.deepcopy(dict(self.program_options))
         if not isinstance(self.harness_options, Mapping):
             raise ValueError(f"{where}: harness_options must be a mapping, got {self.harness_options!r}")
         self.harness_options = dict(self.harness_options)
+        if self.harness_timeout_s is not None:
+            if (
+                isinstance(self.harness_timeout_s, bool)
+                or not isinstance(self.harness_timeout_s, (int, float))
+                or not _positive(self.harness_timeout_s)
+            ):
+                raise ValueError(
+                    f"{where}: harness_timeout_s must be a finite positive number or null, "
+                    f"got {self.harness_timeout_s!r}"
+                )
+            self.harness_timeout_s = float(self.harness_timeout_s)
         try:
             self.eval_overrides = EvalOverrides.coerce(self.eval_overrides)
         except (TypeError, ValueError) as exc:
@@ -649,6 +703,14 @@ class EnvironmentConfig:
                 f"spaces; got {bad}"
             )
         self.exclude_tasks = list(dict.fromkeys(self.exclude_tasks))  # in order, each once
+        if self.web_guard is not None:
+            from platoon.guards.web_guard import WebGuardConfig
+
+            try:
+                validated = WebGuardConfig.coerce(self.web_guard)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"{where}: {exc}") from exc
+            self.web_guard = validated.to_dict() if validated is not None else None
 
     @property
     def label(self) -> str:
@@ -1024,20 +1086,43 @@ class EnvironmentRoute:
     on_harness_exit: HarnessExitPolicy = field(default_factory=HarnessExitPolicy)
     resolve_task: bool = False
     program: str = "single"
+    # The program's options for the route's phase, as the entry writes them (its eval_overrides merged in for an
+    # evaluation route); the rollout parses them against the program's schema (``ep.options``).
+    program_options: dict[str, Any] = field(default_factory=dict)
     harness_options: dict[str, Any] = field(default_factory=dict)
+    harness_timeout_s: float | None = None
     agents: AgentTreeConfig = field(default_factory=AgentTreeConfig)
+    web_guard: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         # Routes travel as plain dicts in Task.misc (asdict); rebuild the nested configs.
         object.__setattr__(self, "agents", AgentTreeConfig.coerce(self.agents))
         object.__setattr__(self, "on_harness_exit", HarnessExitPolicy.coerce(self.on_harness_exit))
+        object.__setattr__(self, "program_options", dict(self.program_options or {}))
         object.__setattr__(self, "harness_options", dict(self.harness_options or {}))
+        if self.harness_timeout_s is not None:
+            object.__setattr__(self, "harness_timeout_s", float(self.harness_timeout_s))
+        if self.web_guard is not None:
+            object.__setattr__(self, "web_guard", copy.deepcopy(dict(self.web_guard)))
 
     def attach(self, task: Task) -> Task:
-        """A shallow copy of ``task`` whose misc carries this route (the original is left untouched)."""
+        """A shallow copy of ``task`` whose misc carries this route (the original is left untouched).
 
+        The route travels as the plain values of its fields (``asdict``), without an ``agents.root_role`` its entry
+        leaves unset, and without ``program_options``, ``harness_timeout_s``, or ``web_guard`` when unset: a config
+        that sets none keeps every rollout request's bytes."""
+
+        payload = asdict(self)
+        if self.agents.root_role is None:
+            del payload["agents"]["root_role"]
+        if not self.program_options:
+            del payload["program_options"]
+        if self.harness_timeout_s is None:
+            del payload["harness_timeout_s"]
+        if self.web_guard is None:
+            del payload["web_guard"]
         routed = copy.copy(task)
-        routed.misc = {**task.misc, ROUTE_MISC_KEY: asdict(self)}
+        routed.misc = {**task.misc, ROUTE_MISC_KEY: payload}
         return routed
 
     @classmethod
@@ -1053,6 +1138,20 @@ class EnvironmentRoute:
         misc = task.get("misc") if isinstance(task, Mapping) else None
         payload = misc.get(ROUTE_MISC_KEY) if isinstance(misc, Mapping) else None
         return None if payload is None else cls(**payload)
+
+
+def entry_root_role(entry: EnvironmentConfig | EnvironmentRoute, *, programs: bool = True) -> str | None:
+    """The role the root agent of an environment entry's rollouts opens with, when the entry or its program names one:
+    its ``agents.root_role``, else, with ``programs``, the one its episode program declares
+    (``@pt.program(root_role=...)``), which resolving the program may import.  None when neither does: its root takes
+    the role ``policy`` (``platoon.harness.agent.ROOT_ROLE``).  A program that does not resolve raises what
+    :func:`platoon.programs.resolve_program` raises."""
+
+    if entry.agents.root_role is not None or not programs:
+        return entry.agents.root_role
+    from platoon.programs import resolve_program
+
+    return resolve_program(entry.program).root_role
 
 
 # The rollouts of a mixture of environments (platoon.train.auto), which run each task with a rollout its route names:
@@ -1136,10 +1235,10 @@ def harness_time_limit_s(task: Task, rollout: str | None) -> float | None:
     ``rollout`` is the reference of the rollout function that runs the task; a mixture's runs it with the rollout
     its route names (:data:`MIXTURE_ROLLOUTS`).  Only platoon's harness rollout (:data:`HARNESS_ROLLOUT`) caps a
     harness with these limits, so a rollout of the environment's own, which runs its harness as it likes, gets None,
-    as does a harness that neither limits.  So does a function harness that an episode program of the environment's
-    own runs (any but :data:`PLATOON_PROGRAMS`), which may run more after the root agent, such as judges, that no
-    limit bounds.  A spec or service that cannot say is logged once and limits nothing: then the other limit counts,
-    or none, and the deadline is never shorter than the harness's time."""
+    as does a harness that neither limits.  So does a harness, a function or a TOML spec, that an episode program of
+    the environment's own runs (any but :data:`PLATOON_PROGRAMS`), which may run more after the root agent, such as
+    judges, that no limit bounds.  A spec or service that cannot say is logged once and limits nothing: then the other
+    limit counts, or none, and the deadline is never shorter than the harness's time."""
 
     if rollout is None or not isinstance(getattr(task, "misc", None), Mapping):  # nothing to go by
         return None
@@ -1149,9 +1248,11 @@ def harness_time_limit_s(task: Task, rollout: str | None) -> float | None:
     named_by = MIXTURE_ROLLOUTS.get(rollout)
     if (getattr(route, named_by) if named_by is not None else rollout) != HARNESS_ROLLOUT:
         return None
-    is_spec, spec_timeout = _spec_limit(route.harness)
-    if not is_spec and route.program not in PLATOON_PROGRAMS:  # a TOML spec runs no episode program
+    if route.program not in PLATOON_PROGRAMS:  # a program of the environment's own, over a function or a spec
         return None
+    is_spec, spec_timeout = _spec_limit(route.harness)
+    if is_spec and route.harness_timeout_s is not None:
+        spec_timeout = route.harness_timeout_s
     agent = _ask_service(
         task,
         "agent_timeout_s",

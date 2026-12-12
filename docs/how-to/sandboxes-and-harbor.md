@@ -55,8 +55,9 @@ real sandboxes leave that variable unset.
 
 A `provider_options` block written for a Singularity site also serves an enroot site: the enroot provider takes
 every singularity name with the same meaning (`gpu: nv` becomes `gpus: all`; `allow_network_none: false` turns off
-`network: none`, which enroot otherwise always offers; `bind_resolv_conf` works on both; `stop_grace_s` is ignored,
-as enroot sandboxes stop at once, and so is `rootfs_layout`, [below](#the-singularity-providers-root-filesystem))
+`network: none`, which enroot otherwise always offers; `bind_resolv_conf` works on both; `rootfs_layout` and
+`rootfs_templates` work on both with hpc-sandbox 0.7, [below](#the-singularity-providers-root-filesystem);
+`stop_grace_s` is ignored, as enroot sandboxes stop at once)
 and refuses what enroot cannot do (`gpu: rocm`, `cgroup_limits: true`, `fakeroot: true`). Two
 options are exceptions: `binary` and `extra_start_args` are each runtime's own executable and container start
 flags, passed through untranslated, so set them per site and leave them out of a block both providers read. The
@@ -67,12 +68,21 @@ Both providers keep the host's environment out of their sandboxes, `TERM` and pr
 commands in a sandbox need a proxy, set its variables in the Harbor service's `env`
 ([step 2](#2-point-a-config-at-the-dataset)).
 
+For workloads that need root capabilities inside a container (nested Docker, `iptables`, `strace`, `mount`, or user
+switching without `--fakeroot` / subordinate ids), Platoon also provides `provider: gvisor` (wrapping
+`hpc_sandbox.GvisorProvider`, requiring `runsc` on `PATH`). When `provider_options.images` is unset or `"sif"`,
+`platoon prepare` and `platoon harbor images build` build local SIF images into the Harbor cache automatically (while
+`enroot` / `oci` image backends stay registry-pulled). Standalone `gvisor` runs single sandboxes; for
+multi-container stacks with `privileged: true` or `cap_add` sidecars on HPC clusters, set `gvisor: true` (or a mapping
+of `GvisorProvider` options such as `{platform: systrap, net_raw: true}`) inside `singularity` or `enroot`
+`provider_options` to run privileged services in gVisor inside the pod.
+
 ### The singularity provider's root filesystem
 
 `rootfs_layout` picks how each sandbox gets its root filesystem, and `HPC_SANDBOX_ROOTFS_LAYOUT` in the job's
-environment sets it for every provider that does not. hpc-sandbox has the layouts from 0.3 on, and the `hpc` extra
-installs 0.5.1 ([The hpc extra](../getting-started/install.md#the-hpc-extra)); with an older one, every sandbox gets a
-copy, and a run that sets `rootfs_layout`, even to `copy`, is refused when its tasks are listed. The layouts:
+environment sets it for every provider that does not. hpc-sandbox has the layouts for Singularity from 0.3 on, and for
+Singularity pods and enroot (both standalone sandboxes and pod services) from 0.7 on; the `hpc` extra installs 0.7.0
+([The hpc extra](../getting-started/install.md#the-hpc-extra)). The layouts:
 
 | `rootfs_layout` | A sandbox's root filesystem | Start, alone / 64 at once on one node | Needs |
 |---|---|---|---|
@@ -89,13 +99,13 @@ included. File operations go through FUSE, so metadata-heavy work is slower (`fi
 instead of 26 ms; 2000 small writes 195 ms instead of 25 ms), while Python imports and large reads are not. A copy
 fork (`agents.fork: copy`) snapshots only what the sandbox wrote and restores it over the same extraction: 0.8 s,
 2.5 s with 64 at once, instead of 2 s and 59 s. A separate verifier's sandbox is a fresh start like any other, a new
-empty layer over the image. GPUs, cgroup limits and `fakeroot` need the copy layout, and the fuse-overlay layout
-needs the node's extraction of the image (hpc-sandbox's `rootfs_templates`, on by default for it): an explicit
-`rootfs_layout: fuse-overlay` with `gpu`, `cgroup_limits`, `fakeroot` (or `--fakeroot` in `extra_start_args`) or
-`rootfs_templates: false` is refused, and the job-wide default leaves such a provider on copies. The enroot provider
-ignores `rootfs_layout`.
+empty layer over the image. On Singularity, GPUs, cgroup limits and `fakeroot` need the copy layout; on both
+Singularity and enroot, the fuse-overlay layout needs the node's extraction of the image (hpc-sandbox's
+`rootfs_templates`, on by default for it), so an explicit `rootfs_layout: fuse-overlay` with `rootfs_templates: false`
+(or on Singularity with `gpu`, `cgroup_limits` or `fakeroot` / `--fakeroot` in `extra_start_args`) is refused, while
+the job-wide default leaves such a provider on copies. Enroot allows GPUs with `fuse-overlay`.
 
-The copy layout and the enroot provider extract a root filesystem at each sandbox's start, so many starts at once on
+The copy layout extracts a root filesystem at each sandbox's start, so many starts at once on
 a node, as at a run's start, contend for its filesystem. `train.max_starting_rollouts` bounds how many rollouts start
 up at once, their sandboxes and harnesses included ([Rollout
 start-ups](train-and-eval.md#rollout-start-ups-experimental)); a separate verifier's sandbox and a copy fork start
@@ -195,8 +205,8 @@ environments:
 
 `service_kwargs` are the options of the Harbor service (`platoon/envs/harbor/service.py`). The ones that name files
 platoon reads, `dataset`, `registry`, `adapter.repo`, `dataset_dir`, `task_dirs`, `splits`, `lock`, `tasks`,
-`overlays` and `mounts[].source`, are relative to the config file that names them, so `./tasks` is the `tasks`
-directory beside the config, wherever platoon runs from ([Write and override
+`overlays`, `mounts[].source`, and `network_policy.blocked_hosts_files`, are relative to the config file that names
+them, so `./tasks` is the `tasks` directory beside the config, wherever platoon runs from ([Write and override
 configs](configs.md#2-build-on-it-with-extends)):
 
 | Option | Default | Meaning |
@@ -212,17 +222,19 @@ configs](configs.md#2-build-on-it-with-extends)):
 | `tool_timeout_s` | 300 | The limit of one tool call (`bash`, `view`, `write`, `edit`, and the tools of the task's MCP servers) for harnesses that use the env's tools |
 | `verifier_timeout_multiplier` | 1.0 | Scales each task's `[verifier] timeout_sec` (default 600) |
 | `agent_timeout_multiplier` | 1.0 | Scales each task's `[agent] timeout_sec`, which bounds the harness ([below](#harness-timeouts-and-crashes)) and, without a rollout `timeout`, a rollout's deadline ([Run it](#4-run-it)) |
+| `agent_timeout_s` | none | Optional per-environment override (in seconds) for each task's `[agent] timeout_sec` before `agent_timeout_multiplier` is applied |
+| `prompt_filter` | none | Optional callable or `module:attr` that rewrites each task's prompt before the harness starts |
 | `reward` | `{primary: reward}` | The [reward contract](#rewards-the-reward-contract-and-log-classifiers): `{primary, components, range, check}`, a reward name, or a list of the names that may train |
 | `verifier_classifiers` | none | Verifier-log patterns that make an outcome `invalid`: a named set (`harbor-common`), `{pattern, kind}` tables, or a list of both |
 | `agent_user` | `refuse` | A task that sets `[agent].user` or `[verifier].user`: `refuse` it, `ignore` the user and run as the sandbox's own user (recorded in the outcome's `ignored_users`), or, since 0.5.0, `honor` it, running each phase as its user as Harbor does ([Users in task sandboxes](#users-in-task-sandboxes)) |
 | `verifier_user` | as `agent_user` | *Since 0.3.0.* What `[verifier].user` gets instead, when set: `refuse`, `ignore`, or `honor`, which runs the tests as that user, root among them ([Verifiers that run as root](#verifiers-that-run-as-root)) |
 | `verifier_provider_options` | none: `provider_options` | *Since 0.3.0.* The provider options of every separate verifier's sandbox, laid over `provider_options`, such as `{rootfs_layout: copy, fakeroot: true}` for verifiers that run as root |
-| `concurrent_tools` | none | Tools that may overlap other calls on the same sandbox (`bash`, `view`) |
+| `concurrent_tools` | none | Tools that may overlap other calls on the same sandbox (`bash`, `view`, or explicitly listed namespaced MCP tools such as `server__tool`) |
 | `queue_timeout_s` | 240 | How long a call or a grade waits for its turn before it is refused (`env_busy`) |
 | `close_timeout_s` | 30 | How long closing waits for calls in flight before it stops the sandbox |
 | `max_artifact_bytes` | 1 GiB | The largest artifact a separate verifier receives; a larger one is left out, and the tests decide what its absence means |
 | `sandbox_start_budget_s` | 600 | What a rollout's deadline allows each sandbox start, the task's and a separate verifier's ([Run it](#4-run-it)) |
-| `stacks`, `network_policy`, `on_sidecar_down` | `auto`, `task`, `invalid` | *Since 0.5.0.* Whether and how multi-container tasks run, the network of every sandbox, and what a sidecar that is down at grading makes the outcome ([Multi-container tasks](#multi-container-tasks)) |
+| `stacks`, `network_policy`, `on_sidecar_down` | `auto`, `task`, `invalid` | *Since 0.5.0.* Whether and how multi-container tasks run, the network policy (`task`, `none`, or a structured `{mode, allowed_hosts, extra_allowed_hosts, agent_extra_allowed_hosts, verifier_extra_allowed_hosts, blocked_hosts, blocked_hosts_files, allow_non_global}` mapping: [Network policies and filtered egress](#network-policies-and-filtered-egress)), and what a sidecar that is down at grading makes the outcome ([Multi-container tasks](#multi-container-tasks)) |
 | `node_services` | none | *Since 0.5.0.* The services the node runs once for every rollout, by name, which a dataset's overlay names for the compose services they serve (`external`); `platoon train` and `platoon eval` start them before the first rollout ([Node services](#node-services)) |
 
 Values like `${HF_TOKEN}` or `${REGION:-us}` in a task's `env` tables are read from the host: `[environment] env`
@@ -312,6 +324,66 @@ episode program of its own (a `program` other than `single` and `gym`, which may
 such as judges), whose limits platoon cannot know, a worker's deadline is `worker_unbounded_rollout_budget_seconds`
 (a day), and an evaluation slot's is 900 s plus what the task needs beyond the harness.
 
+### Network policies and filtered egress
+
+Harbor tasks can declare `network_mode` (`"no-network"`, `"public"`, or `"allowlist"`) and `allowed_hosts` in
+`[environment]`, `[agent]`, `[verifier]`, and `[verifier.environment]` (`[agent]` and `[verifier]` override
+`[environment]`; `[verifier.environment]` inherits `[verifier]`). In your config, `service_kwargs.network_policy`
+can be:
+
+- `"task"` (default): honor each task's declared `network_mode` and `allowed_hosts` per phase.
+- `"none"`: isolate every sandbox and stack (`network_mode = "no-network"`) in every phase.
+- A structured mapping (`NetworkPolicyOverride`):
+
+```yaml
+environments:
+  - name: science-open
+    service: harbor
+    service_kwargs:
+      dataset: hf://example/tasks@<rev>
+      network_policy:
+        mode: task                       # "task", "none", "public", or "allowlist"
+        blocked_hosts: ["huggingface.co"]
+        blocked_hosts_files:
+          - ./blocked-hosts.txt          # relative to the config file
+        verifier_extra_allowed_hosts: [] # optional phase-specific allowlist additions
+    web_guard:
+      enforcement: zero_and_mask         # zero_and_mask | zero | mask | log
+      blocked_hosts_files:
+        - ./blocked-hosts.txt
+      sources_files:
+        - ./sources.json
+      infra_ports: [10613, 6379]
+```
+
+Whenever a phase requires filtered egress (`mode: allowlist`, or `mode: public` with any `blocked_hosts` /
+`blocked_hosts_files`), Platoon starts the sandbox with `network="none"` and attaches a rootless host-side
+`EgressProxy` (`platoon.sandbox.egress`) over `SandboxSpec.upstreams["egress"]` (`HTTP_PROXY` / `HTTPS_PROXY` routed
+through an internal localhost forwarder to a read-only bind-mounted Unix socket). The proxy enforces:
+
+- **Exact and wildcard host matching** (`example.com`, `*.example.com`, `.example.com`) with blocklist precedence.
+- **TLS ClientHello SNI verification** on `CONNECT` tunnels so an agent cannot connect to an allowed hostname while
+  sending a different SNI (or raw IP/non-TLS tunnel).
+- **SSRF protection**: resolves hostnames on the host and blocks loopback, private, link-local, multicast, and
+  reserved IP ranges before dialing.
+- **Live phase switching**: updates the active policy on the shared proxy between agent and verifier phases when
+  grading runs inside the same sandbox, and records allowed/denied counts plus denied hosts in
+  `outcome.metadata["egress"]` (and `verifier_egress`).
+- **Upstream proxy chaining**: honors host `HTTP_PROXY`, `HTTPS_PROXY`, and `NO_PROXY` environment variables (or an
+  explicit `upstream_proxy` URL) so compute nodes in proxy-only HPC enclaves can still reach allowed public hosts
+  while keeping local host-policy, Host-header, and TLS SNI enforcement intact before dialing upstream.
+
+On `gvisor`, `GvisorProvider` defaults `host_uds="open"` so `network="none"` sandboxes can connect to both the
+gateway and egress Unix sockets without opening host networking.
+
+As defense-in-depth alongside runtime egress filtering, `environments[].web_guard` (`platoon.guards.web_guard`)
+inspects runtime egress denials and agent actions (tool-call arguments and CodeAct payloads, never chain-of-thought
+reasoning text) for blocked hosts, reward tampering (`/logs/verifier`, `reward.txt`, `reward.json`), code/repo
+fetching, infrastructure endpoints/ports, dataset or task source identifiers, and custom regex patterns. In
+`zero_and_mask` mode (the default when `web_guard` is configured), flagged trajectories receive reward `0.0` and have
+their completion tokens masked out of gradients via deferred error filtering; `zero`, `mask`, and `log` modes apply
+reward zeroing only, token masking only, or audit logging/telemetry (`web_guard/*`) only.
+
 ## Prepare a config, once per site
 
 A run never builds what it needs unasked: an image or a toolchain needs network access, a container builder and
@@ -357,7 +429,7 @@ environments[science] dataset: fetched hf://my-org/science-tasks@3f1c0e9b6d2a4c8
 environments[science] hold-out: 5% of each source_dataset, grouped by kaggle_dataset_name, else split_group, joined by shared input files, seed 0
   ...
 environments[science] images: built 2 with the oci builder into the image map /shared/platoon-cache/harbor/images/singularity.json
-environments[science] toolchain openhands-1.54.0: built at /shared/platoon-cache/toolchains/openhands-1.54.0 for openhands@1.54.0.post2 (sha256:...)
+environments[science] toolchain openhands-1.54.0: built at /shared/platoon-cache/toolchains/openhands-1.54.0 for openhands@1.54.0.post3 (sha256:...)
 policy tokenizer: loaded Qwen/Qwen3.5-4B through the chat_template renderer, into the Hugging Face cache
 ready: 4 made now, 0 already current
 ```
@@ -731,7 +803,7 @@ as not checked and do not fail the check.
 
 | Builder | How | Where |
 |---|---|---|
-| `oci` (default) | `singularity build --oci` runs the Dockerfile with rootless BuildKit, as a Docker build does: multi-stage builds, step flags, here-documents, and an `ADD` of a URL (verifying its `--checksum`) or of a git repository; its single squashfs layer is unpacked and rebuilt as a native SIF, and the image config's `ENV`, `WORKDIR`, `USER`, `ENTRYPOINT` and `CMD` go into the map. SingularityCE's BuildKit cannot load the frontend image a `# syntax=` directive names, and builds with its own Dockerfile frontend instead: a directive that names a 1.x release of Docker's (`# syntax=docker/dockerfile:1.7`) is left out, and one that names another frontend (labs, a third party's) is refused | SingularityCE 4.1 or later, `unsquashfs` (from squashfs-tools 4.4 or later to record the image's file owners, which users honored on hpc-sandbox need); the network, for base images and remote `ADD` sources |
+| `oci` (default) | `singularity build --oci` runs the Dockerfile with rootless BuildKit, as a Docker build does: multi-stage builds, step flags, here-documents, and an `ADD` of a URL (verifying its `--checksum`) or of a git repository; its single squashfs layer is unpacked and rebuilt as a native SIF, and the image config's `ENV`, `WORKDIR`, `USER`, `ENTRYPOINT` and `CMD` go into the map. On Apptainer sites (which lack `--oci`), Platoon falls back to rootless `podman build` → `podman save --format oci-archive` → `apptainer build` (automatically using gVisor `runsc` with `--runtime-flag=overlay2=none` when available so multi-stage builds and non-root `USER` steps succeed without `/etc/subuid`). SingularityCE's BuildKit cannot load the frontend image a `# syntax=` directive names, and builds with its own Dockerfile frontend instead: a directive that names a 1.x release of Docker's (`# syntax=docker/dockerfile:1.7`) is left out, and one that names another frontend (labs, a third party's) is refused | SingularityCE 4.1 or later (or Apptainer + rootless Podman), `unsquashfs` (from squashfs-tools 4.4 or later to record the image's file owners, which users honored on hpc-sandbox need); the network, for base images and remote `ADD` sources |
 | `def` | a translation to a `Bootstrap: docker` definition file built with `--fakeroot`, in which each `RUN` runs in a shell of its own that starts in the current `WORKDIR` and sees the `ARG` values, as in a Docker build; it refuses what it cannot translate faithfully (multi-stage builds, `ARG` without a default, `USER`, `SHELL`, step flags, here-documents, an `ADD` of a URL, a git repository or an archive), naming the `oci` builder. A definition file keeps none of the image's configuration, so the map records its base image's, from the registry, under what the Dockerfile sets (`CMD`, `ENTRYPOINT`, `EXPOSE`, ...) | Singularity or Apptainer with fakeroot; the network, for the base image's configuration |
 | `docker` | `docker build`, tagged `platoon-harbor:<key>` for the `docker` provider; with `--push REPO`, pushed and recorded by digest (enroot sites import that digest). The only builder that passes a sidecar's build arguments (compose's `build.args`): the others refuse an image that has any | Docker or Podman (`PLATOON_DOCKER=podman`) |
 
@@ -956,7 +1028,7 @@ restore brings back `main`'s files, not its services.
 | Option | Default | Meaning |
 |---|---|---|
 | `stacks` | `auto` | `auto` runs a stack on a provider that runs stacks, and refuses it elsewhere; `refuse` refuses every stack; `host_network` runs every stack on the host-network fallback, each service a single sandbox of the provider on the node's network ([below](#stacks-on-the-host-network)) |
-| `network_policy` | `task` | `task` gives each phase the network the task asks for (`network_mode`, `[agent]`'s and `[verifier]`'s); `none` gives every sandbox and stack none, in every phase, for datasets whose answers the web holds (a provider that cannot run a sandbox without a network refuses the tasks then) |
+| `network_policy` | `task` | `task` gives each phase the network the task asks for (`network_mode` and `allowed_hosts` on `[environment]`, `[agent]`, `[verifier]`, and `[verifier.environment]`); `none` gives every sandbox and stack none, in every phase; a structured mapping (`{mode, allowed_hosts, extra_allowed_hosts, agent_extra_allowed_hosts, verifier_extra_allowed_hosts, blocked_hosts, blocked_hosts_files, allow_non_global}`) enforces host allowlists/blocklists through the host-side rootless `EgressProxy` ([Network policies and filtered egress](#network-policies-and-filtered-egress)) |
 | `on_sidecar_down` | `invalid` | What a sidecar that is down at grading makes the outcome: `invalid` (`sidecar_unhealthy`), or `grade`, which runs the tests anyway |
 | `node_services` | none | The services a node runs once for every rollout on it, which serve the compose services a dataset's overlays mark `external` ([below](#node-services)) |
 
@@ -1116,7 +1188,8 @@ function harnesses, and CLI harnesses that take the environment's tools over MCP
   agent can reach: commands in `main` share the stack's network (on `process`, the host's loopback), so they can call
   any tool of a server directly, as they can run anything else there;
 - recorded with the agent's tool calls (`misc.tool_calls` of its trajectory);
-- in their turn with the other tools, one at a time (`concurrent_tools` names generic tools only), so none runs while
+- in their turn with the other tools, one at a time unless explicitly listed in `concurrent_tools` (which accepts both
+  generic tools and namespaced MCP tools like `server__tool`), so none runs while
   the task is graded; a call that fails, or gets no answer within `tool_timeout_s`, is an error result;
 - with their text cut as the generic tools' output is (30,000 characters), where every block but an image or audio is
   text (an embedded resource, a link or a block of a type MCP does not have as its JSON); an answer longer than 16 MiB
@@ -1858,6 +1931,7 @@ any other setting (`platoon harness show openhands` lists them):
 | `num_retries` | `0` | The SDK's `num_retries`, which counts attempts at a model call that fails transiently: 0 and 1 make one, 5 up to five. A retry may send a call the gateway already recorded, so training keeps 0 |
 | `condenser` | `none` | `llm_summarizing` adds a summarizing condenser, the SDK's with the changes below, which condenses past 240 events, or when the gateway answers that a prompt overflows the context window |
 | `condenser_max_tokens` | `0` | Above 0, a token trigger for the summarizing condenser, which it then runs whatever `condenser` says: it also condenses before a model call whose prompt would be longer than this many tokens, as the gateway counts them |
+| `reasoning_effort` | `default` | Sent with each of the agent's model calls, its condensations' too, as `chat_template_kwargs.reasoning_effort`: the gateway renders the call with it, under a chat-template renderer, whose model's template decides what the values mean (`low`, `high`, ...). `default` sends none, so the policy renderer's own `reasoning_effort` holds |
 | `allow_token_count_estimate` | `false` | Allow approximate SDK counts when gateway counting fails; by default the rollout stops instead |
 
 The defaults are the training settings. The step limit is the run's `max_steps` (default 30), the runner's
@@ -1934,7 +2008,7 @@ uses, and otherwise stop with exit 78 and the `platoon prepare` command for thei
 
 ```text
 platoon: what the run needs is not prepared on this site:
-  environments[harbor-openhands].harness: harness openhands@1.54.0.post2 runs from the toolchain openhands-1.54.0,
+  environments[harbor-openhands].harness: harness openhands@1.54.0.post3 runs from the toolchain openhands-1.54.0,
   which a run never builds, and it is not built there (toolchain root /shared/toolchains)
   prepare it with: platoon prepare train.yaml
 ```
@@ -1987,10 +2061,13 @@ The gateway also limits the agents a rollout may mint over its HTTP agent API (`
 since code the policy runs in the sandbox can read the agent's key; `PLATOON_MAX_MINTED_AGENTS` sets another
 limit. A minted agent shares its parent's step budget: the policy calls of the root and of every agent minted under
 it count against one budget. For the same reason the gateway answers a harness in the task sandbox with a permission
-error (HTTP 403), and samples nothing, for a call it marks `judge` (`X-Platoon-Call-Kind`), which never trains, and,
-under a gateway step budget (`[budget] enforce = "gateway"`), for a call it marks `aux`, which that budget does not
-count. Without a gateway step budget, as for `openhands`, its `aux` calls are sampled, recorded and trained as its
-policy calls are, and the gateway counts neither. Harnesses on the rollout host keep their `aux` and `judge` calls.
+error (HTTP 403), and samples nothing, for a call it marks `judge` (`X-Platoon-Call-Kind`), which never trains; for a
+`judge` agent it asks to mint (`POST /v1/platoon/agents {"role": "judge"}`), which would sample the judge's policy
+(a frozen judge, where `agents.roles` binds one) in calls that never train either, and mints nothing; and, under a
+gateway step budget (`[budget] enforce = "gateway"`), for a call it marks `aux`, which that budget does not count.
+Without a gateway step budget, as for `openhands`, its `aux` calls are sampled, recorded and trained as its policy
+calls are, and the gateway counts neither. Harnesses on the rollout host keep their `aux` and `judge` calls and their
+`judge` agents, and a program still opens its own judge (`EpisodeContext.judge_endpoint`).
 
 ### 4. Check a dataset first
 
@@ -2168,8 +2245,9 @@ environment/docker-compose.yaml makes the environment a multi-container stack (s
 provider runs no multi-container stacks; the task is refused, never started without them
 ```
 
-Some task settings are read but not enforced: an allowlist network runs with the host network, and `storage_mb`
-is ignored. `environment/Dockerfile` is built only through an image map ([Build task images](#build-task-images));
+Some task settings are read but not enforced: `storage_mb` is ignored (`network_mode = "allowlist"` and
+`allowed_hosts` are enforced through the host-side `EgressProxy`, see
+[Network policies and filtered egress](#network-policies-and-filtered-egress)). `environment/Dockerfile` is built only through an image map ([Build task images](#build-task-images));
 without one, a task runs its `docker_image` or `default_image`. A `docker_image` that is a `.sif` or `.sqsh` file, or
 an absolute path, is used as written; any other reference without a scheme gets `docker://`.
 

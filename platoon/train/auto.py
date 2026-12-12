@@ -21,7 +21,15 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
-from platoon.options import PHASES, Phase, check_harness_options, harness_options, phase_of
+from platoon.options import (
+    PHASES,
+    Phase,
+    check_harness_options,
+    check_program_options,
+    harness_options,
+    phase_of,
+    program_options,
+)
 from platoon.registry import import_from_string, import_modules, resolve_component
 from platoon.task import Task
 from platoon.train.components import (
@@ -784,9 +792,9 @@ class TaskRouter:
 def check_environment_routes(environments: Sequence[EnvironmentConfig]) -> None:
     """Build the route of every entry that has one (:func:`environment_routes`), for each phase, before any task is
     listed or env server contacted, so that a harness that does not resolve, cannot run as configured, takes no such
-    options or could never train is refused first, with exit 78.  The train and eval commands call it once the
-    entries' packages are imported; the rollout command builds the same routes when it loads its task
-    (:class:`TaskRouter`)."""
+    options or could never train, and program options that the entry's program does not take, are refused first,
+    with exit 78.  The train and eval commands call it once the entries' packages are imported; the rollout command
+    builds the same routes when it loads its task (:class:`TaskRouter`)."""
 
     for phase in PHASES:
         environment_routes(environments, phase=phase, only_routed=True)
@@ -824,9 +832,10 @@ def environment_route(
     A harness that does not resolve (an unknown or ambiguous name, a malformed spec, a spec file that does not
     exist, a ``module:function`` that does not import or is not an ``@harness``), that cannot run as configured, or
     whose rollouts could never train (:func:`harness_setting_problems`), and options its harness does not take
-    (``platoon.options``), are a ``ConfigError``, which the CLI reports with one line per problem and exit 78.  The
-    route carries the harness options of ``phase`` (``eval``: with ``eval_overrides`` applied); ``index`` is the
-    entry's position in ``environments``, for the dotted paths of option problems.
+    (``platoon.options``), are a ``ConfigError``, which the CLI reports with one line per problem and exit 78; so are
+    program options that its program, resolved when the entry sets some, does not take.  The route carries the harness
+    and program options of ``phase`` (``eval``: with ``eval_overrides`` applied); ``index`` is the entry's position in
+    ``environments``, for the dotted paths of option problems.
     """
 
     from platoon.harness.registry import get_harness
@@ -847,6 +856,7 @@ def environment_route(
     where = f"environments.{index}" if index is not None else f"environments[{environment.label}]"
     for harness in harnesses:
         problems += check_harness_options(environment, harness, where=where, phases=(phase,)).problems
+    problems += _program_option_problems(environment, where=where, phase=phase)
     if problems:
         raise ConfigError(list(dict.fromkeys(problems)))
     return EnvironmentRoute(
@@ -864,9 +874,28 @@ def environment_route(
         on_harness_exit=environment.on_harness_exit,
         resolve_task=environment.service is not None and environment.task_loader is None,
         program=environment.program,
+        program_options=program_options(environment, phase),
         harness_options=harness_options(environment, phase),
+        harness_timeout_s=environment.harness_timeout_s,
         agents=environment.agents,
+        web_guard=dict(environment.web_guard) if environment.web_guard is not None else None,
     )
+
+
+def _program_option_problems(environment: EnvironmentConfig, *, where: str, phase: Phase) -> list[str]:
+    """The problems of the program options an entry sets (``program_options``, ``eval_overrides.program_options``)
+    against its program's schema, the program resolved for them; none for an entry that sets none, whose program a
+    route never resolves (a rollout of a program that does not resolve fails where it runs it)."""
+
+    if not environment.program_options and not environment.eval_overrides.program_options:
+        return []
+    from platoon.programs import resolve_program
+
+    try:
+        program = resolve_program(environment.program)
+    except Exception as exc:  # noqa: BLE001 - an unknown name, or a module:attr that does not import
+        return [f"{where}.program: {exc}"]
+    return check_program_options(environment, program, where=where, phases=(phase,)).problems
 
 
 def check_harness_toolchains(environments: Sequence[EnvironmentConfig]) -> None:
@@ -920,6 +949,7 @@ def harness_toolchains(environments: Sequence[EnvironmentConfig]) -> list[str]:
     stages on its node before its first rollout (:func:`platoon.harness.toolchains.prestage`).  Training and
     evaluation run the same harnesses (``eval_overrides`` changes their options only), so this covers both."""
 
+    from platoon.harness.function import FunctionHarness
     from platoon.harness.registry import get_harness
     from platoon.harness.spec import HarnessSpec
     from platoon.harness.toolchains import is_named
@@ -931,7 +961,16 @@ def harness_toolchains(environments: Sequence[EnvironmentConfig]) -> list[str]:
                 harness = get_harness(ref)
             except (ValueError, OSError, ImportError, AttributeError):
                 continue  # refused where the route is built, with its own error
-            toolchain = harness.install.toolchain if isinstance(harness, HarnessSpec) else None
+            toolchain: str | None = None
+            if isinstance(harness, HarnessSpec):
+                toolchain = harness.install.toolchain
+            elif (
+                isinstance(harness, FunctionHarness)
+                and harness.name == "platoon-harness"
+                and environment.placement != "local"
+            ):
+                configured = environment.harness_options.get("toolchain")
+                toolchain = configured if isinstance(configured, str) and configured else None
             if toolchain is not None and is_named(toolchain):
                 names.append(toolchain)
     return list(dict.fromkeys(names))
@@ -939,6 +978,10 @@ def harness_toolchains(environments: Sequence[EnvironmentConfig]) -> list[str]:
 
 # Services whose sessions have no task sandbox, so a harness spec acts on their envs only through MCP tools.
 _SANDBOXLESS_SERVICES = ("table", "python://", "ors+http://", "ors+https://")
+# platoon's programs that run function harnesses only (``gym`` scores a ``pt.gym.loop`` harness, and
+# ``platoon-harness`` hands its harness a bridge object), which an entry whose harness is a TOML spec cannot run.  Any
+# other program, the environment's own included, runs a spec as its episode's root.
+FUNCTION_HARNESS_PROGRAMS = ("gym", "platoon-harness")
 
 
 def harness_setting_problems(
@@ -950,11 +993,16 @@ def harness_setting_problems(
     ``harnesses`` are the entry's resolved harnesses (``EnvironmentConfig.harness_refs``).  A harness spec that
     cannot disable its built-in tools cannot run with ``builtins: disable``.  The rest applies when the entry's
     training or evaluation rollouts run through ``harness_rollout`` (``harness_rollout``; a rollout of the entry's
-    own runs its harness as it likes).  A TOML harness spec runs as one agent with no episode program, so with one:
+    own runs its harness as it likes).  A TOML harness spec runs as one agent: directly under the default program,
+    ``single``, and under any other as the root of the program's episode (:mod:`platoon.harness.spec_episode`), so with
+    one:
 
-    * on ``service: table`` (tasks with no tools and no grader) every rollout is ``invalid`` (``self_grade``);
-    * a ``program`` other than ``single``, and ``agents`` settings, never apply (``agents.max_depth: 0``, which says
-      that no agent spawns, is consistent with a spec, and its other ``agents`` settings are moot);
+    * on ``service: table`` (tasks with no tools and no grader) every rollout of ``single`` is ``invalid``
+      (``self_grade``): only a program of the entry's own can set a table's outcome;
+    * a program that runs function harnesses only (:data:`FUNCTION_HARNESS_PROGRAMS`: ``gym``, ``platoon-harness``)
+      never runs, and ``agents`` settings never apply (``agents.max_depth: 0``, which says that no agent spawns, is
+      consistent with a spec, and its other ``agents`` settings are moot), but for ``agents.root_role``, the role its
+      root agent takes as any root does;
     * without ``[mcp]`` it reaches the env's tools only from inside a task sandbox, so on a service without one
       (``table``, ``python://``, ``ors+http(s)://``), or placed ``local``, it cannot act on the environment: every
       rollout scores 0 (``no_submit``), or on Harbor the task's tests grade a sandbox it never acted in.
@@ -975,9 +1023,11 @@ def harness_setting_problems(
     ]
     if not harness_rollout:
         return problems
+    from platoon.programs import is_default_program
+
     service = environment.service or ""
     for spec in specs:
-        if service == "table":
+        if service == "table" and is_default_program(environment.program):
             problems.append(
                 f"{where}: harness {spec.ref} is a TOML harness spec, which runs no episode program, and a task table "
                 "has no grader, so every rollout would be invalid (self_grade) and none would train; play a table "
@@ -997,15 +1047,19 @@ def harness_setting_problems(
             )
     if specs:
         names = ", ".join(spec.ref for spec in specs)
-        if environment.program != "single":
+        if environment.program.partition("@")[0] in FUNCTION_HARNESS_PROGRAMS:
             problems.append(
-                f"{where}: program {environment.program!r} never runs: harness {names} is a TOML harness spec, which "
-                "runs as one agent with no episode program; use a function harness, or the default program (single)"
+                f"{where}: program {environment.program!r} never runs: harness {names} is a TOML harness spec, and "
+                "that program runs function harnesses only; use a function harness, the default program (single), "
+                "or a program of your own, which runs the spec as its root"
             )
-        if environment.agents != AgentTreeConfig() and environment.agents.max_depth != 0:  # 0: no subagents, as here
+        # A spec's root takes its role as any root does (agents.root_role); agents.max_depth: 0 says that no agent
+        # spawns, as here.
+        subagents = replace(environment.agents, root_role=None)
+        if subagents != AgentTreeConfig() and subagents.max_depth != 0:
             problems.append(
                 f"{where}: agents settings never apply: harness {names} is a TOML harness spec, which cannot spawn "
-                "subagents; use a function harness, or leave agents out"
+                "subagents; use a function harness, or leave out every agents setting but root_role"
             )
     if len(specs) < len(harnesses):  # a function harness, which may spawn subagents
         problem = _env_child_grading_problem(environment)

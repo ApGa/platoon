@@ -4,9 +4,15 @@ A credit estimator (:class:`CreditEstimator`, or a subclass of :class:`CreditEst
 entry (``environments[].credit``, with its ``credit_options``) and built once per start, ``Class(setup, options)``
 (:class:`CreditSetup`).  Its ``assign`` runs once per training group, in the trainer process, after every member has
 settled: it sees the group (:class:`CreditGroup`) with every member (:class:`MemberRollout`), and, when it asks for
-them (``needs_agents``), every agent of every member (:class:`AgentRun`: its role, its policy, its own reward and its
-rows), and it sets the advantages of the rows (:class:`TrainingSample`), on their action tokens.  The error-token
-filter, the group's verdict and its output follow, as without an estimator.  An evaluation never runs one.
+them (``needs_agents``), every agent of every member (:class:`AgentRun`: its role, its policy, its own reward, the
+spans its trajectory names and its rows), and it sets the advantages of the rows (:class:`TrainingSample`), on their
+action tokens.  The error-token filter, the group's verdict and its output follow, as without an estimator.  An
+evaluation never runs one.
+
+A program may name spans of an agent's trajectory (:class:`Span`): some of its model calls, with a reward of their own,
+so that each span trains on its own reward and a call in no scored span trains nothing.  Only an estimator that reads
+them (``reads_spans``) may credit a training group whose agents name spans: under any other credit the run stops
+(:mod:`platoon.train.credit.runtime`), since that credit would train every call of the agent on the agent's reward.
 
 The ``assign`` calls of different groups run concurrently, each switching to the others at its awaits: what an
 estimator keeps of one group stays in the call's locals, or in the group.  An estimator with state to resume (a running
@@ -24,7 +30,8 @@ torch when they are called.
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+import dataclasses
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar, Protocol
 
@@ -46,9 +53,10 @@ DEFAULT_ASSIGN_TIMEOUT_SECONDS = 600.0
 @dataclass(eq=False)
 class TrainingSample:
     """One row to train (``datum``), with who produced it: the policy that sampled it and trains on it, the member of
-    the group whose rollout it is (its place among the members that returned a result), and, when the estimator asked
-    for agents (``needs_agents``), the agent, its role, its trajectory and its depth in the agent tree.  It lives in
-    the trainer process only: what reaches the training service is the datum."""
+    the group whose rollout it is (its place among the members that returned a result), when the estimator asked for
+    agents (``needs_agents``), the agent, its role, its trajectory and its depth in the agent tree, the version of its
+    policy that sampled it (``version``), and the model calls it trains (``calls``).  It lives in the trainer process
+    only: what reaches the training service is the datum."""
 
     datum: tinker.Datum
     policy: PolicyId
@@ -57,6 +65,22 @@ class TrainingSample:
     role: str | None = None
     trajectory_id: str | None = None
     depth: int | None = None
+    # The version of its policy the row was sampled at: the oldest its own model calls sampled, whatever
+    # train.stale_filter is, or its rollout's when one of them recorded none.  A row built without one reads the version
+    # its datum carries (its checkpoint_version); None when it carries none.
+    version: int | None = None
+    # The model calls whose sampled tokens the row trains on, each as ``(call_id, start, end)``: the call's id (its
+    # step's ``completion_id``) and the target tokens ``[start, end)`` those tokens fill, in the order the converter
+    # merged them; a call the row keeps only as context, such as a message ``filter_message_actions`` masks, is not
+    # one.  Empty when the conversion that made the row recorded none.  An estimator that reads spans tells each call's
+    # span by them (``AgentRun.spans``).
+    calls: tuple[tuple[str, int, int], ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.version is None:
+            carried = self.datum.loss_fn_inputs.get("checkpoint_version")
+            values = list(carried.data) if carried is not None else []  # flat, whatever its shape ([1], or [])
+            self.version = int(values[0]) if values else None
 
     @property
     def advantages(self) -> torch.Tensor:
@@ -99,16 +123,28 @@ class TrainingSample:
         self.datum.loss_fn_inputs["advantages"] = TensorData.from_torch(advantages)
 
 
+@dataclass(frozen=True)
+class Span:
+    """Some of an agent's model calls that its program credits together (its trajectory's ``misc["spans"]``): the
+    calls, by id (their steps' ``completion_id``, as :attr:`TrainingSample.calls` names them), and their reward, on the
+    scale of the agent's own; None when the span was not scored, which is no reward of 0."""
+
+    calls: frozenset[str]
+    reward: float | None
+
+
 @dataclass
 class AgentRun:
     """One agent of one member's rollout: its trajectory, its parent's trajectory (None for the root), its role
-    (``policy`` for the root unless its program says otherwise; a child's is the role it was minted with), the policy it
-    samples, its depth in the tree, its reward and its rows.  ``reward`` is its trajectory's processed reward, as the
-    converter loaded it onto its action tokens; None when it was not scored: the agent was interrupted, or it is a
-    child whose verifier gave no verdict (a judge error, an unparseable or a pending verdict), whose 0 is no score.  An
-    estimator never trains an unscored agent's reward as 0, nor counts it in a baseline.  An agent whose rows the
-    converter left out has no ``samples``: an unscored one, and a scored child that was sampled out or that its parent
-    did not use, whose reward still counts."""
+    (the root's: its entry's root role, ``policy`` without one; a child's: the role it was minted with), the policy it
+    samples, its depth in the tree, its reward, its rows and the spans its trajectory names.  ``reward`` is its
+    trajectory's processed reward, as the converter loaded it onto its action tokens; None when it was not scored: the
+    agent was interrupted, or it is a child whose verifier gave no verdict (a judge error, an unparseable or a pending
+    verdict), whose 0 is no score.  An estimator never trains an unscored agent's reward as 0, nor counts it in a
+    baseline.  An agent whose rows the converter left out has no ``samples``: an unscored one, and a scored child that
+    was sampled out or that its parent did not use, whose reward still counts.  ``spans`` is None when its trajectory
+    names no spans; else it holds every span the trajectory names, scored or not (none when it names spans and has
+    none), and each call of a scored span trains on its span's reward, every other call of the agent on nothing."""
 
     agent_id: str
     trajectory_id: str
@@ -118,6 +154,7 @@ class AgentRun:
     depth: int
     reward: float | None
     samples: list[TrainingSample] = field(default_factory=list)
+    spans: tuple[Span, ...] | None = None
 
 
 @dataclass
@@ -186,9 +223,11 @@ class CreditGroup:
     """One training group, as its estimator sees it: its task, its label (its value of the run's label column) and its
     environment entry, the entry's training settings (``settings``), the members that returned a result, in the group's
     order, the run's policies (``policies``, each as an estimator may read it), each policy's version when ``assign``
-    began (``versions``; it does not move during the call, although the policies may publish meanwhile), and where the
+    began (``versions``; it does not move during the call, although the policies may publish meanwhile), where the
     group's own statistics go (``stats``: in a training group the ``DeferredStats`` that the step that consumes the
-    group records, outside one the stats tracker; an estimator's metrics belong under ``credit/``)."""
+    group records, outside one the stats tracker; an estimator's metrics belong under ``credit/``), and the task's own
+    columns (``columns``).  :meth:`only` views it over the agents of some roles alone, as ``credit: roles`` hands each
+    role's estimator its part of the group."""
 
     task_id: str
     label: str | None
@@ -198,6 +237,10 @@ class CreditGroup:
     policies: Mapping[PolicyId, PolicyView]
     versions: Mapping[PolicyId, int]
     stats: DeferredStats | StatsTracker
+    # The task's own columns, by name, each as text as a label reads it: the columns of its dataset row (a Harbor
+    # task's index fields, a dataset loader's columns) but platoon's own (task_id, and those whose names start with
+    # _platoon), and none whose value is empty or not a scalar.
+    columns: Mapping[str, str] = field(default_factory=dict)
 
     def samples(self) -> list[TrainingSample]:
         """Every row of the group, member by member, each member's in its order."""
@@ -208,6 +251,27 @@ class CreditGroup:
         """Every agent of the group, member by member (none when the estimator did not ask for them)."""
 
         return [agent for member in self.members for agent in member.agents]
+
+    def only(self, *, roles: Collection[str]) -> CreditGroup:
+        """A view of the group over the agents of ``roles`` alone, and their rows: the same task, settings, policies,
+        versions, statistics and columns, and every member, in its order and with its index, its root's reward and
+        its result, holding only its agents of those roles and the rows tagged with them.  The view's rows are the
+        group's own, not copies: an advantage set on one is set on the group's row.  Without tags (an estimator that
+        does not read agents) a view holds no row.  A ``TypeError`` for a single string, which is no collection of
+        roles."""
+
+        if isinstance(roles, str) or not all(isinstance(role, str) for role in roles):
+            raise TypeError(f"roles: a collection of agent roles, such as ['solver'], got {roles!r}")
+        kept = frozenset(roles)
+        members = [
+            dataclasses.replace(
+                member,
+                samples=[sample for sample in member.samples if sample.role in kept],
+                agents=[agent for agent in member.agents if agent.role in kept],
+            )
+            for member in self.members
+        ]
+        return dataclasses.replace(self, members=members)
 
 
 @dataclass(frozen=True)
@@ -227,6 +291,10 @@ class CreditSetup:
     # Each policy as the estimator may read it (its renderer, its tokenizer, its scores), by id: what an estimator that
     # scores with another policy (a teacher) reads it from.  Empty outside a run (a test's setup).
     policy_views: Mapping[PolicyId, PolicyView] = field(default_factory=dict)
+    # How many of its own versions old each policy's rows of the entry may be and still train, by id: the stale
+    # filter's bound on them (the policy's own max_staleness, else the entry's, else train.max_staleness; main's
+    # always the entry's), None for no bound.  Empty outside a run (a test's setup): no bound is known.
+    max_staleness: Mapping[PolicyId, int | None] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -245,12 +313,15 @@ class CreditEstimator(Protocol):
     """What the trainer calls of a credit estimator: ``assign(group)``, once per training group, awaited.
 
     ``needs_agents``: True when it reads the group's agents (``MemberRollout.agents``) and the rows' tags; the rollout
-    workers then tag each row with its agent (worker protocol 3).  Optional: ``settle(group)``, synchronous, the one
-    place where an estimator with state changes it; ``state()`` and ``load_state(state)``, which give and take that
-    state as JSON data; and ``assign_timeout_seconds``, how long ``assign`` may take on one group
-    (:data:`DEFAULT_ASSIGN_TIMEOUT_SECONDS` without it; None: no limit).  An estimator that raises in any of them, or
-    whose ``assign`` runs out of time, stops the run with an error that names it, its entry and the group; but a
-    policy's failed scoring that its ``assign`` lets through (:class:`ScoringFailed`) fails only the group."""
+    workers then tag each row with its agent (worker protocol 3).  Optional: ``reads_spans``, True when it reads the
+    spans its agents name (``AgentRun.spans``), which needs ``needs_agents``: a group whose agents name spans stops the
+    run under an estimator without it; ``settle(group)``, synchronous, the one place where an estimator with state
+    changes it; ``state()`` and ``load_state(state)``, which give and take that state as JSON data;
+    ``assign_timeout_seconds``, how long ``assign`` may take on one group (:data:`DEFAULT_ASSIGN_TIMEOUT_SECONDS`
+    without it; None: no limit); and ``credits_single_members``, a bool, True when it can give a group of one member
+    advantages other than 0 (False without it).  An estimator that raises in any of them, or whose ``assign`` runs out
+    of time, stops the run with an error that names it, its entry and the group; but a policy's failed scoring that its
+    ``assign`` lets through (:class:`ScoringFailed`) fails only the group."""
 
     needs_agents: ClassVar[bool]
 
@@ -268,12 +339,18 @@ class CreditEstimatorBase:
 
     # Whether it reads the group's agents and the rows' tags (CreditEstimator.needs_agents).
     needs_agents: ClassVar[bool] = False
+    # Whether it reads the spans its agents name (AgentRun.spans), which needs needs_agents: a group whose agents name
+    # spans stops the run under an estimator that does not.
+    reads_spans: ClassVar[bool] = False
     # Its options' schema: a dataclass, a pydantic model, or a function of the options' mapping that returns them parsed
     # and raises ValueError; None: it takes no options.  ``self.options`` holds them parsed.
     options_schema: ClassVar[Any] = None
     # How long ``assign`` may take on one group, in seconds, before the run stops with an error that names the
     # estimator; None: no limit.  An estimator that calls a service may set it, from its options say, in ``__init__``.
     assign_timeout_seconds: float | None = DEFAULT_ASSIGN_TIMEOUT_SECONDS
+    # Whether it can give a group of one member advantages other than 0, as a running baseline across groups can: the
+    # warning that an entry's groups of one rollout train nothing leaves out an entry it credits.
+    credits_single_members: ClassVar[bool] = False
 
     def __init__(self, setup: CreditSetup, options: Any = None) -> None:
         """Keep what the estimator is built with: ``setup`` (:class:`CreditSetup`) and ``options``, parsed against

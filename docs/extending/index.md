@@ -20,7 +20,7 @@ links the guide that walks through it.
 | Harbor tasks | Harbor task directories | `service: harbor` | `service_kwargs:` `dataset_dir` or `task_dirs`, `splits`, `provider` | [Sandboxes and Harbor tasks](../how-to/sandboxes-and-harbor.md) |
 | A named environment (since 0.2.0) | `pt.EnvironmentEntry(name, version=..., **keys)`: an environment entry's keys, with the options each harness needs | a `platoon.environments` entry point, or `module:attr` | `env: name@version` | [Named environments](#named-environments) |
 | An environment service | classes that follow `EnvironmentService` and `EnvSession` | `module:Class`, or a function that returns a service | `service:` and `service_kwargs:` | [Write an environment service](environment-services.md) |
-| An episode program | `@pt.program(name)` on `async def fn(ep: pt.EpisodeContext) -> pt.Outcome` | `package:`, `module:function`, or a `platoon.programs` entry point (since 0.2.0) | `program:`; its settings in the rollout config's `extra` | [Episode programs](../tutorials/programs.md) |
+| An episode program | `@pt.program(name)` on `async def fn(ep: pt.EpisodeContext) -> pt.Outcome` | `package:`, `module:function`, or a `platoon.programs` entry point (since 0.2.0) | `program:`, and its options next to it, in `program_options` | [Episode programs](../tutorials/programs.md) |
 | A finalizer | `fn(collection: pt.TrajectoryCollection)`, sync or async | added by an episode program: `ep.add_finalizer(fn)` | the program | [Reward processors and finalizers](rewards.md#write-a-finalizer) |
 | A reward processor | `fn(trajectory: dict) -> (reward, {component: value})` | `module:function`, or a `platoon.reward_processors` entry point (since 0.2.0) | `reward_processor:` | [Reward processors and finalizers](rewards.md#write-a-reward-processor) |
 | Verifier agents | nothing new: your harness runs with a verifier's goal | built in | `agents.child_grading: verifier` and `agents.verifier` | [Judges and verifiers](judges-and-verifiers.md#verifier-agents) |
@@ -176,7 +176,7 @@ from the first-party extension `platoon-textcraft` (`extensions/textcraft`).
 ## Compatibility and provenance
 
 *Since 0.2.0.* An extension states the versions of platoon it works with in its requirements
-(`platoon >= 0.5, < 0.6`: below 1.0, a minor release may break extensions). Before platoon imports any of its
+(`platoon >= 0.7, < 0.8`: below 1.0, a minor release may break extensions). Before platoon imports any of its
 components, it checks that range against the running platoon from the installed metadata, and refuses an extension
 whose range excludes it, with an error that names both versions. Set `PLATOON_IGNORE_EXTENSION_REQUIREMENTS=1` to load
 it anyway, for example while you develop against a checkout of platoon.

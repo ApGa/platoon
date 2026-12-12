@@ -118,3 +118,7 @@ class GroupSettings:
     @property
     def worker_python_env_isolation(self) -> bool:
         return bool(self._get("worker_python_env_isolation"))
+
+    @property
+    def worker_nodes(self) -> list[str]:
+        return list(self._get("worker_nodes"))

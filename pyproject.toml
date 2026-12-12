@@ -2,7 +2,7 @@
 name = "platoon"
 # The release version, set here and nowhere else: platoon.__version__, `platoon --version` and lock.json read it from
 # this file in a checkout and from the installed metadata otherwise (CONTRIBUTING.md, "Release a version").
-version = "0.5.0"
+version = "0.7.0"
 description = "Build and train systems of agents."
 authors = [
     {name = "Apurva Gandhi", email = "apurvag@cs.cmu.edu"}
@@ -65,14 +65,17 @@ dependencies = [
 [project.optional-dependencies]
 # HPC task sandboxes: the singularity and enroot providers adapt hpc-sandbox (platoon/sandbox/hpc.py), and rely on the
 # working-directory errors, download reports and image cache of its 0.2, the root filesystem layouts of 0.3, the
-# fakeroot option of 0.4, with which Harbor verifiers run as root on Singularity, and the pods and owner manifests of
-# 0.5, with which Harbor stacks run as pods (platoon/sandbox/hpc_stacks.py) and fakeroot sandboxes give an image's files
-# their owners. The lower bound is 0.5.1, the release they are tested against, whose pods run from group-owned storage
-# and under a umask such as 027 and whose idle services outlive a command's kill -9 -1, so that an environment that
-# holds an older hpc-sandbox upgrades instead of keeping it: with 0.4, a run refuses stacks, and the tasks whose
-# sandboxes need an owner manifest, when it lists its tasks, naming 0.5.
+# fakeroot option of 0.4, with which Harbor verifiers run as root on Singularity, the pods and owner manifests of 0.5,
+# and the pod overlays and enroot fuse-overlay layout of 0.7. The lower bound is 0.7.0, the release they are tested
+# against, so that an environment holding an older hpc-sandbox upgrades instead of keeping it.
 hpc = [
-    "hpc-sandbox>=0.5.1,<0.6",
+    "hpc-sandbox>=0.7.0,<0.8",
+]
+# Teams of agents that platoon-harness runs, rolled out and trained as one episode by the platoon-harness harness and
+# program (platoon/harness/builtin/platoon_harness), which import it only when they run. Its base install is its SDK,
+# which needs pydantic alone; a minor release of it may change the SDK's API.
+platoon-harness = [
+    "platoon-harness>=0.2,<0.3",
 ]
 # ORS-native environments (python:// and ors+http:// services); 0.1.125 and 0.1.163 are both supported. structlog
 # (which openreward requires) quiets the SDK's loggers (platoon/envs/ors/sdk.py), which needs 25.1's
@@ -81,13 +84,14 @@ ors = [
     "openreward>=0.1.125",
     "structlog>=25.1",
 ]
-# The Tinker SDK and tinker-cookbook, for training, evaluation, the model gateway and platoon.testing. tinker-cookbook
-# stays below 0.4: 0.4.0 made Renderer.parse_response return a ParseTermination where the gateway reads a bool, and
-# 0.4.2 and later need tinker>=0.22.3 (the SDK upgrade, RFC 0006). The trainer, the renderers and the testing kit's
-# toy tokenizer import torch, transformers and tokenizers themselves (tinker and tinker-cookbook require them too).
+# The Tinker SDK and tinker-cookbook, for training, evaluation, the model gateway and platoon.testing. Kept as an
+# open lower-bounded range rather than pinned to a single SDK version so platoon works across Tinker services on
+# different protocol versions (for example 0.16.1 services as well as hosted Tinker and miles-tinker on 0.36-0.40+).
+# The trainer, the renderers and the testing kit's toy tokenizer import torch, transformers and tokenizers themselves
+# (tinker and tinker-cookbook require them too).
 tinker = [
-    "tinker==0.16.1",
-    "tinker-cookbook>=0.3.0,<0.4",
+    "tinker>=0.16.1",
+    "tinker-cookbook>=0.3.0",
     "tokenizers",
     "torch",
     "transformers",

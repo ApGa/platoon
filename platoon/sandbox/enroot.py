@@ -7,10 +7,12 @@ long-lived container per sandbox in its own user, mount, PID and IPC namespaces,
 ``provider: enroot``.
 
 Its options pass through to ``hpc_sandbox.EnrootProvider`` (``scratch_root`` on node-local storage,
-``image_cache``, ``gpus``, ``remap_root``, ...), which also takes the singularity provider's names, so a
-``provider_options`` block written for a Singularity site serves an enroot site too, except ``binary`` and
-``extra_start_args``, which each runtime reads as its own.  ``root`` is one more name for ``remap_root``, and
-``rootfs_layout``, whose layouts only the singularity provider has, is ignored (:func:`enroot_options`).
+``image_cache``, ``gpus``, ``remap_root``, ``rootfs_layout``, ``rootfs_templates``, ...), which also takes the
+singularity provider's names, so a ``provider_options`` block written for a Singularity site serves an enroot site too,
+except ``binary`` and ``extra_start_args``, which each runtime reads as its own.  ``root`` is one more name for
+``remap_root`` (:func:`enroot_options`).  ``rootfs_layout`` (``copy`` or ``fuse-overlay``, or
+``HPC_SANDBOX_ROOTFS_LAYOUT`` for a whole job) applies to both standalone sandboxes and pod services with
+hpc-sandbox 0.7.
 
 Multi-container stacks run as hpc-sandbox pods here too (:mod:`platoon.sandbox.hpc_stacks`), with hpc-sandbox 0.5:
 enroot maps one id into a container, so their sidecars run as your own uid, never as a root that switches users.
@@ -19,37 +21,33 @@ enroot pods are experimental until a site runs platoon's pod tests with them.
 
 from __future__ import annotations
 
+import os
+import shutil
 from collections.abc import Mapping
 from typing import Any
 
 from platoon.sandbox.hpc import HpcProvider
-
-# The singularity provider's option that enroot has no use for: ``rootfs_layout`` (enroot creates each sandbox's root
-# filesystem its own way).  hpc-sandbox's EnrootProvider takes it from 0.3 on, but refuses ``fuse-overlay``, which a
-# block shared with a Singularity site may set.
-_IGNORED = ("rootfs_layout",)
+from platoon.sandbox.singularity import ROOTFS_LAYOUTS
 
 
 def enroot_options(options: Mapping[str, Any]) -> dict[str, Any]:
     """``hpc_sandbox.EnrootProvider`` options for a ``provider_options`` block: the block as it is, with ``root``,
-    another name for ``remap_root`` (uid 0 inside, your uid outside; the default), renamed, and without
-    ``rootfs_layout``.  ``root`` is an enroot-only alias: the singularity provider does not take it.
+    another name for ``remap_root`` (uid 0 inside, your uid outside; the default), renamed.  ``root`` is an
+    enroot-only alias: the singularity provider does not take it.
 
     The singularity provider's names pass through, since ``hpc_sandbox.EnrootProvider`` takes them with the same
     meaning: ``gpu: nv`` is ``gpus: all`` (every GPU this process may use; ``gpus`` also takes a list such as
     ``0,1``), ``allow_network_none: false`` refuses ``network: none`` (which enroot otherwise always offers: every
     sandbox has its own network namespace), ``bind_resolv_conf`` and ``cgroup_limits: false`` mean what they mean
-    there, and ``stop_grace_s`` is ignored (a sandbox stops by SIGKILL).  ``rootfs_layout``, whose ``fuse-overlay``
-    hpc-sandbox's ``EnrootProvider`` refuses, is the one singularity name left out, so a block shared with a Singularity
-    site may set it.  What enroot cannot honor raises ``ValueError`` when the provider is built: in hpc-sandbox,
-    ``gpu: rocm``, ``cgroup_limits: true`` (``cpus`` stays advisory, ``memory_mb`` arms the memory watchdog),
-    ``fakeroot: true`` (0.4 on: enroot maps only your uid, so root there cannot switch users) and both ``gpu`` and
-    ``gpus`` set; here, both ``root`` and ``remap_root`` given.
+    there, ``stop_grace_s`` is ignored (a sandbox stops by SIGKILL), and ``rootfs_layout`` / ``rootfs_templates``
+    pass through (hpc-sandbox 0.7 on).  What enroot cannot honor raises ``ValueError`` when the provider is built:
+    in hpc-sandbox, ``gpu: rocm``, ``cgroup_limits: true`` (``cpus`` stays advisory, ``memory_mb`` arms the memory
+    watchdog), ``fakeroot: true`` (enroot maps only your uid, so root there cannot switch users),
+    ``rootfs_layout: fuse-overlay`` with ``rootfs_templates: false``, and both ``gpu`` and ``gpus`` set; here,
+    both ``root`` and ``remap_root`` given.
     """
 
     translated = dict(options)
-    for name in _IGNORED:
-        translated.pop(name, None)
     if "root" in translated:
         if "remap_root" in translated:
             raise ValueError("Set remap_root or root for the enroot provider, not both")
@@ -76,6 +74,31 @@ class EnrootProvider(HpcProvider):
             "the enroot provider starts no sandbox without a network while its provider_options set "
             "allow_network_none: false (enroot needs no site permission for one: set it to true or leave it out)"
         )
+
+    @classmethod
+    def rootfs_layout_refusal(cls, options: Mapping[str, Any]) -> str | None:
+        """Why a provider built with ``options`` could not give its sandboxes the root filesystem layout they ask for
+        (``rootfs_layout``, else ``HPC_SANDBOX_ROOTFS_LAYOUT``), read from the options and this host without building
+        it; None when nothing stops it."""
+
+        explicit = options.get("rootfs_layout")
+        layout = explicit or os.environ.get("HPC_SANDBOX_ROOTFS_LAYOUT") or "copy"
+        if layout not in ROOTFS_LAYOUTS:
+            return f"rootfs_layout must be one of {', '.join(ROOTFS_LAYOUTS)}, not {layout!r}"
+        if layout == "copy":
+            return None
+        if options.get("rootfs_templates") is False:
+            return (
+                "the fuse-overlay layout lies over the node's template of the image: leave rootfs_templates on"
+                if explicit is not None
+                else None
+            )
+        missing = [tool for tool in ("fuse-overlayfs",) if shutil.which(tool) is None]
+        if shutil.which("fusermount3") is None and shutil.which("fusermount") is None:
+            missing.append("fusermount3")
+        if missing:
+            return f"the fuse-overlay layout needs {' and '.join(missing)} on PATH"
+        return None
 
     @classmethod
     def root_refusal(cls, options: Mapping[str, Any]) -> str | None:

@@ -112,10 +112,10 @@ DigestResolver = Callable[[str], str | None]
 ConfigResolver = Callable[[str], tuple[str, Mapping[str, Any]]]
 
 BUILDERS = ("oci", "def", "docker")
-# The builder that builds images a sandbox provider runs: SIF files for singularity (def where the runtime is
-# Apptainer: provider_builder), local images for docker.  The other providers pull their images from a registry
-# (enroot), or run none (process).
-PROVIDER_BUILDERS = {"singularity": "oci", "docker": "docker"}
+# The builder that builds images a sandbox provider runs: SIF files for singularity and SIF-backed gvisor
+# (def where the runtime is Apptainer: provider_builder), local images for docker.  The other providers pull
+# their images from a registry (enroot, or gvisor with images="enroot"/"oci"), or run none (process).
+PROVIDER_BUILDERS = {"singularity": "oci", "gvisor": "oci", "docker": "docker"}
 _SQUASHFS_MAGIC = b"hsqs"
 # A "# syntax=" parser directive, and the frontend images of Docker's own Dockerfile syntax, 1.x releases (and
 # latest) without labs features, which BuildKit's built-in Dockerfile frontend implements.
@@ -503,7 +503,7 @@ def build_image(
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
         raise BuildError(f"{type(exc).__name__}: {exc} (log: {log_path})") from exc
     finally:
-        shutil.rmtree(work, ignore_errors=True)
+        _rmtree_force(work)
     receipt = {
         "builder_version": runner.version(builder),
         "built_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -944,6 +944,8 @@ class _Runner:
 def _build_oci(
     runner: _Runner, context: Path, work: Path, target: Path
 ) -> tuple[Path, dict[str, Any], list[Owner] | None]:
+    if _runtime_is_apptainer():
+        return _build_oci_podman(runner, context, work, target)
     singularity = _singularity_binary()
     oci = work / "image.oci.sif"
     runner.run([singularity, "build", "--oci", str(oci), "Dockerfile"], cwd=context)
@@ -994,6 +996,91 @@ def _build_oci(
     finally:
         partial.unlink(missing_ok=True)
     return target, config, owners
+
+
+def _build_oci_podman(
+    runner: _Runner, context: Path, work: Path, target: Path
+) -> tuple[Path, dict[str, Any], list[Owner] | None]:
+    """Build an OCI Dockerfile with rootless Podman and pack a native Apptainer SIF.
+
+    Used when ``--builder oci`` is selected on a host whose Singularity runtime is Apptainer
+    (which lacks SingularityCE's ``build --oci`` BuildKit integration). Works both with and
+    without ``/etc/subuid`` mappings via ``overlay.ignore_chown_errors=true`` and cgroupfs.
+    """
+
+    podman = _podman_binary()
+    if podman is None:
+        raise BuildError(
+            "the oci builder requires SingularityCE 4.1+ (`singularity build --oci`) or `podman` "
+            "on Apptainer hosts; install podman or set PLATOON_PODMAN"
+        )
+    apptainer = _singularity_binary()
+    podman_root = work / "podman-root"
+    podman_run = work / "podman-run"
+    podman_tmp = work / "podman-tmp"
+    podman_root.mkdir(mode=0o700, exist_ok=True)
+    podman_run.mkdir(mode=0o700, exist_ok=True)
+    podman_tmp.mkdir(mode=0o700, exist_ok=True)
+    sub_env = dict(runner.env)
+    sub_env.pop("DBUS_SESSION_BUS_ADDRESS", None)
+    sub_env["TMPDIR"] = str(podman_tmp)
+    sub_env["APPTAINER_TMPDIR"] = str(podman_tmp)
+    sub_env["SINGULARITY_TMPDIR"] = str(podman_tmp)
+    sub_runner = _Runner(runner.log_path, timeout_s=runner.timeout_s, env=sub_env)
+
+    tag = f"localhost/platoon-harbor-oci:{uuid.uuid4().hex[:16]}"
+    base_cmd = [
+        podman,
+        "--cgroup-manager=cgroupfs",
+        "--root",
+        str(podman_root),
+        "--runroot",
+        str(podman_run),
+        "--storage-driver",
+        "overlay",
+        "--storage-opt",
+        "overlay.ignore_chown_errors=true",
+    ]
+    runsc = _runsc_binary()
+    if runsc is not None:
+        base_cmd.extend(
+            [
+                f"--runtime={runsc}",
+                "--runtime-flag=ignore-cgroups",
+                "--runtime-flag=network=host",
+                "--runtime-flag=platform=systrap",
+                "--runtime-flag=overlay2=none",
+            ]
+        )
+    sub_runner.run(
+        [
+            *base_cmd,
+            "build",
+            "--format",
+            "docker",
+            "--isolation",
+            "oci",
+            "--network=host",
+            "-t",
+            tag,
+            "-f",
+            "Dockerfile",
+            ".",
+        ],
+        cwd=context,
+    )
+    raw_config = sub_runner.run([*base_cmd, "image", "inspect", "--format", "{{json .Config}}", tag])
+    config_obj = json.loads(raw_config or "{}")
+    oci_tar = work / "image.oci.tar"
+    sub_runner.run([*base_cmd, "save", "--format", "oci-archive", "-o", str(oci_tar), tag])
+    partial = target.with_name(f".{target.name}.{uuid.uuid4().hex[:8]}.partial")
+    try:
+        sub_runner.run([apptainer, "build", str(partial), f"oci-archive://{oci_tar}"])
+        os.replace(partial, target)
+    finally:
+        partial.unlink(missing_ok=True)
+        oci_tar.unlink(missing_ok=True)
+    return target, {"config": config_obj}, None
 
 
 def _build_def(
@@ -1362,11 +1449,45 @@ def _docker_binary() -> str:
     return os.environ.get("PLATOON_DOCKER") or "docker"
 
 
-def provider_builder(provider: str) -> str | None:
-    """The builder of the images that the sandbox provider ``provider`` runs (:data:`PROVIDER_BUILDERS`): for
-    ``singularity`` ``oci``, but ``def`` where its runtime is Apptainer, which has no BuildKit; None for a provider
-    that pulls its images from a registry (``enroot``) or runs none (``process``)."""
+def _podman_binary() -> str | None:
+    return os.environ.get("PLATOON_PODMAN") or shutil.which("podman")
 
+
+def _runsc_binary() -> str | None:
+    return os.environ.get("PLATOON_RUNSC") or shutil.which("runsc")
+
+
+def _rmtree_force(path: Path) -> None:
+    """Remove ``path``, adding user-write permission to read-only image layers before retrying."""
+
+    def _onexc(_func: Any, target: str, _exc: BaseException) -> None:
+        try:
+            parent = os.path.dirname(target)
+            if parent:
+                os.chmod(parent, os.stat(parent).st_mode | 0o700)
+            if not os.path.islink(target):
+                os.chmod(target, os.stat(target).st_mode | 0o700)
+            if os.path.isdir(target) and not os.path.islink(target):
+                os.rmdir(target)
+            else:
+                os.unlink(target)
+        except OSError:
+            pass
+
+    if path.exists():
+        shutil.rmtree(path, onexc=_onexc)
+
+
+def provider_builder(provider: str, provider_options: Mapping[str, Any] | None = None) -> str | None:
+    """The builder of the images that the sandbox provider ``provider`` runs (:data:`PROVIDER_BUILDERS`): for
+    ``singularity`` and SIF-backed ``gvisor`` (``images`` unset or ``"sif"``) ``oci``, or ``def`` where its runtime
+    is Apptainer, which has no BuildKit; None for a provider that pulls its images from a registry (``enroot``, or
+    ``gvisor`` with ``images`` set to ``"enroot"`` or ``"oci"``) or runs none (``process``)."""
+
+    if provider == "gvisor":
+        images = (provider_options or {}).get("images")
+        if images is not None and images != "sif":
+            return None
     builder = PROVIDER_BUILDERS.get(provider)
     return "def" if builder == "oci" and _runtime_is_apptainer() else builder
 

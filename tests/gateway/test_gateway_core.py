@@ -244,6 +244,39 @@ def test_chat_template_kwargs_and_reasoning_effort():
     assert ChatRequest.from_params([USER], {}).render.render_kwargs is None
 
 
+def test_a_requests_reasoning_effort_reaches_the_renderer_only_through_chat_template_kwargs():
+    """A program sets one rollout's effort through its harness, which sends it in chat_template_kwargs; the
+    top-level reasoning_effort that clients send unasked (OpenHands' condenser sends "high") changes nothing."""
+
+    effort = {"extra_body": {"chat_template_kwargs": {"reasoning_effort": "low"}}}
+    assert ChatRequest.from_params([USER], effort).render.render_kwargs == {"reasoning_effort": "low"}
+    both = {"chat_template_kwargs": {"reasoning_effort": "high", "enable_thinking": True}}
+    assert ChatRequest.from_params([USER], both).render.render_kwargs == {
+        "enable_thinking": True,
+        "reasoning_effort": "high",
+    }
+    assert ChatRequest.from_params([USER], {"reasoning_effort": "high"}).render.render_kwargs is None
+    assert ChatRequest.from_params([USER], {"extra_body": {"reasoning_effort": "low"}}).render.render_kwargs is None
+    for value in (2, "", ["low"]):
+        with pytest.raises(ValueError, match="chat_template_kwargs.reasoning_effort"):
+            ChatRequest.from_params([USER], {"chat_template_kwargs": {"reasoning_effort": value}})
+
+
+def test_a_renderer_that_takes_no_effort_renders_the_call_as_it_would_without_one(gateway, sampler, caplog):
+    """tinker_cookbook's renderers take no reasoning_effort: the call renders as before, and the gateway says so."""
+
+    sampler.script = [Completion("one"), Completion("two")]
+    agent = open_root(gateway)
+
+    chat(gateway, agent, [USER])
+    with caplog.at_level("WARNING", logger="platoon.gateway.core"):
+        chat(gateway, agent, [USER], chat_template_kwargs={"reasoning_effort": "low"})
+
+    first, second = (call["prompt"].to_ints() for call in sampler.calls)
+    assert first == second
+    assert "ignores chat_template_kwargs ['reasoning_effort']" in caplog.text
+
+
 def test_context_window_clamps_and_rejects_overflow(make_gateway, sampler):
     sampler.script = [Completion("ok")]
     gateway = make_gateway(context_window_length=64)

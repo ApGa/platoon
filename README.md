@@ -51,6 +51,7 @@ pip install 'platoon[tinker,ors]'     # or uv pip install, or uv add in a uv pro
 | `tinker` | the Tinker SDK and tinker-cookbook | training and evaluation |
 | `ors` | the `openreward` SDK | ORS environments, including the examples |
 | `hpc` | `hpc-sandbox` | Singularity/Apptainer and enroot task sandboxes, for Harbor datasets on clusters |
+| `platoon-harness` | the `platoon-harness` SDK | running and training a team of agents through platoon-harness ([how](docs/how-to/teams.md)) |
 
 The quickstart below, the tutorials and the example environments are in the repository. To run them, clone it
 and install from its lock file with uv:
@@ -61,7 +62,7 @@ cd platoon
 uv sync --extra tinker --extra ors
 ```
 
-Below 1.0, a minor release may change the API, so pin one (`platoon[tinker,ors]>=0.5,<0.6`);
+Below 1.0, a minor release may change the API, so pin one (`platoon[tinker,ors]>=0.7,<0.8`);
 [CHANGELOG.md](CHANGELOG.md) has the release notes.
 
 `platoon train`, `platoon eval` and `platoon rollout` need `TINKER_API_KEY` to sample the policy, and the Tinker
@@ -232,7 +233,7 @@ Harbor and platoon name the same things differently:
 | platoon | Harbor | What it is |
 |---|---|---|
 | environment | dataset | An `environments` entry with `service: harbor`: one dataset's tasks, their sandboxes and their grading. `dataset:` names it, as `hf://<org>/<name>@<commit>`, a Harbor Hub package (`harbor://<org>/<name>@<ref>`), a git directory (`git+<url>@<commit>#<path>`) or a directory |
-| harness | agent | What plays each task, in the task's sandbox (`harness:`): `platoon-bash`, `mini-swe-agent@2.4.6`, `openhands@1.54.0.post2` or your own |
+| harness | agent | What plays each task, in the task's sandbox (`harness:`): `platoon-bash`, `mini-swe-agent@2.4.6`, `openhands@1.54.0.post3` or your own |
 | provider | environment | The container runtime that starts each sandbox: `docker`, `singularity` or `enroot`, named by the site profile, or by `provider` in an entry's `service_kwargs` |
 | task | task | One task directory: `task.toml`, `instruction.md`, `environment/`, `tests/` and `solution/` |
 | verifier | verifier | The task's `tests/`, which write `reward.txt` or `reward.json` once the harness is done; `reward` in the entry's `service_kwargs` says which reported reward trains |
@@ -249,7 +250,7 @@ Hub, held-out splits, rewards, images, harnesses in task sandboxes and what plat
 | `platoon-codeact` | function | writes Python cells that call the tools as functions, and can launch subagents from code |
 | `platoon-bash` | TOML spec | a small bash agent that needs only `python3`; it also offers the env's tools when they are served over MCP |
 | `mini-swe-agent@2.4.6` | TOML spec | [mini-swe-agent](https://github.com/SWE-agent/mini-swe-agent), installed in the task sandbox |
-| `openhands@1.54.0.post2` | TOML spec | an OpenHands SDK agent in the task sandbox, configured by options (reasoning replay, request timeout, retries, a condenser), from a toolchain that `platoon prepare` builds once per site |
+| `openhands@1.54.0.post3` | TOML spec | an OpenHands SDK agent in the task sandbox, configured by options (reasoning replay, request timeout, retries, a condenser), from a toolchain that `platoon prepare` builds once per site |
 | `platoon-oracle`, `platoon-noop` | function | no model calls: run the task's reference solution, or nothing, to check a dataset |
 
 `uv run platoon harness list` lists every harness with the distribution that provides it, and `platoon harness
@@ -314,7 +315,7 @@ the problem, and so does an option a harness does not take (`harness_options`, w
 | `platoon/sandbox/` | task sandboxes: `process`, `docker`, `singularity` and `enroot` |
 | `platoon/hooks.py` | named hooks through which extensions plug into core |
 | `extensions/` | first-party extensions, each a distribution of its own in the uv workspace: `extensions/textcraft` (`platoon-textcraft`) |
-| `recipes/` | configs that reproduce published experiments, checked on CPU: `recipes/rao` |
+| `recipes/` | configs that reproduce published experiments, or run platoon's features on their settings, checked on CPU: `recipes/rao`, `recipes/frontiersmith` and `recipes/teams` |
 | `examples/` | runnable examples, each tested in `tests/examples/` |
 
 ## Contributing and development
@@ -324,7 +325,7 @@ without local files), the commit and pull request conventions, and how to add an
 renderer or an example. In short, set up a development environment and run the checks that CI runs:
 
 ```bash
-uv sync --dev --extra tinker --extra ors
+uv sync --dev --extra tinker --extra ors --extra platoon-harness
 uv run pre-commit install         # lint each commit and check its message
 uv run pytest tests
 uvx pre-commit run --all-files    # ruff and ruff format, as CI runs them

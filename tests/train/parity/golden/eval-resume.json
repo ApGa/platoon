@@ -46,6 +46,7 @@
     "sampling_precedence": "request",
     "skip_subagent_reward_computation": false,
     "step_timeout": 300,
+    "stop_on_truncation": true,
     "timeout": null,
     "train": true,
     "verbose": true
@@ -102,6 +103,7 @@
     "sampling_precedence": "request",
     "skip_subagent_reward_computation": false,
     "step_timeout": 300,
+    "stop_on_truncation": true,
     "timeout": null,
     "train": true,
     "verbose": true
@@ -177,11 +179,11 @@
     "INFO Sampling client created successfully",
     "INFO Step 3/6 | Epoch 1 | Batch time: <t>s | Datums: 4",
     "INFO Starting evaluation at step 3",
-    "INFO Evaluation completed in <t>s for 2 tasks",
     "WARNING All datums had zero advantage for microbatch 0 (minibatch 0): its objective is zero, so it takes no forward/backward",
     "WARNING Minibatch 0 of batch 3 takes no optimizer update: none of its microbatches had a nonzero objective",
     "INFO Batch 3 (step 4) takes no optimizer update: its objective is zero (every advantage is exactly zero: say every group's rollouts scored alike), and a step whose objective is zero never steps the optimizer, whatever filter_zero_advantage_datums says; the policy stays at version 2",
     "INFO Step 4/6 | Epoch 1 | Batch time: <t>s | Datums: 4",
+    "INFO Evaluation completed in <t>s for 2 tasks",
     "ERROR forward_backward_async submission failed after <t>s: the training service went away",
     "INFO Training complete. Total time: <t>s"
    ],

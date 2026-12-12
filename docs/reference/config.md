@@ -130,7 +130,7 @@ again.
 | `every` | int \| None | `null` | Units of `strategy` between events, training steps unless it says epoch; 0 never triggers the event (None: 0, or 1 when the config sets strategy). |
 | `strategy` | "step" \| "epoch" \| None | `null` | The unit of `every`: `step`, a training step, or `epoch`, a pass over the training tasks (None: step). A config that sets it and leaves `every` out triggers the event every 1 of its units. |
 | `at_start` | bool | `false` | Also evaluate the starting policy, at step 0, and apply the first update only once that evaluation has ended, so that the held-out curve starts at the base model (or at the weights `checkpoint.load_checkpoint_path` loads). False: the first evaluation is at step `every`. It concerns step 0 alone: a start that resumes there runs the evaluation again only when no earlier start completed it. Ignored, with a warning, when `every` is 0. |
-| `max_concurrent_rollouts` | int \| None | `null` | Rollouts that run at once during an evaluation (None: 256). A group's rollouts start together, so as many whole groups of workflow_config.group_size run at once as it holds, and it must hold one. |
+| `max_concurrent_rollouts` | int \| None | `null` | Rollouts that run at once during an evaluation (None: 256). A group's rollouts start together, so as many whole groups of workflow_config.group_size run at once as it holds, and it must hold one. During training, evaluation rollouts also draw from training's shared rollout permit pool (`train.max_concurrent_rollouts`), so training and evaluation together never exceed `train.max_concurrent_rollouts` while evaluation itself stays capped at `eval.max_concurrent_rollouts`. |
 | `workflow_config` | [WorkflowConfig](#workflowconfig) | `WorkflowConfig(group_size=1, filter_errors=false, filter_zero_advantage_datums=false)` | How evaluation rollouts run. A training config that loads lays the section over `train.workflow_config`: the keys it leaves out keep training's rollout settings (`rollout_config`, whose `inference_params` merge key by key) and rollout-worker settings (`rollout_isolation`, `worker_start_method` and the other `worker_*` keys), and this default's values for the keys that shape groups, advantages and filters (`group_size: 1`, `filter_errors: false`, `filter_zero_advantage_datums: false`; the straggler keys, `leave_one_out_baseline` and the rest as their class has them). A key the section sets replaces training's, `null` included: an `inference_params` key set to `null` leaves it to the gateway's default, and an `extra` replaces training's whole. One that sets `min_successful_group_size` or a straggler quorum above 1 sets `group_size` too. An environment's `eval_workflow_kwargs` overrides `filter_errors`, which only shapes evaluation datums; nothing trains on them. |
 
 <a id="environmentconfig"></a>
@@ -173,8 +173,8 @@ entry's `package` registers.
 | `task_sampler_options` | dict[str, Any] | `{}` | Options of the entry's task_sampler, checked against its options when the config loads (pass_rate's: explore, max_draws_per_epoch, max_outstanding_per_task, candidates, seed); `uniform` takes none. |
 | `group_admission` | str \| None | `null` | Which of the entry's settled training groups count toward the batch (experimental; null: the run's, `train.group_admission`, with its options): `all`, `informative`, a name the entry's `package` registers with `@group_admission`, or `module:Class`. Once any entry's rule is not `all`, every entry's groups are counted as train.group_admission says (a stale or failed group of an entry at `all` no longer counts toward the batch), and train.refill's cap is the run's. A named environment cannot set it. See docs/how-to/train-and-eval.md. |
 | `group_admission_options` | dict[str, Any] | `{}` | Options of the entry's own group_admission, which they go with (an entry that sets none inherits the run's rule and options); `all` takes none. |
-| `credit` | str \| None | `null` | How the entry's training groups turn rewards into advantages (experimental; null: the workflow's own credit, each rollout's datums centered on the group's completed-root baseline): `group` (that credit, as an estimator), `keyed` (each agent centered on the mean reward of the group's agents of its key: task, policy, role, depth), a name the entry's `package` registers with `@credit_estimator`, or `module:Class`. Its estimator runs once per group in the trainer, never in an evaluation. A named environment cannot set it. See docs/how-to/train-and-eval.md. |
-| `credit_options` | dict[str, Any] | `{}` | Options of the entry's credit estimator, checked against its options when the config loads (keyed's: key, leave_one_out); `group` takes none. |
+| `credit` | str \| None | `null` | How the entry's training groups turn rewards into advantages (experimental; null: the workflow's own credit, each rollout's datums centered on the group's completed-root baseline): `group` (that credit, as an estimator), `keyed` (each agent centered on the mean reward of the group's agents of its key: task, policy, role, depth), `reverse_kl` (on-policy distillation from a frozen teacher), `running` (each agent centered on running statistics of the groups that settled before it, for groups of one rollout), `roles` (each agent role credited by an estimator of its own, with a share of the advantage mass per role), a name the entry's `package` registers with `@credit_estimator`, or `module:Class`. Its estimator runs once per group in the trainer, never in an evaluation; a training group whose agents name spans stops the run under any credit but an estimator that reads them, such as `keyed`. A named environment cannot set it. See docs/how-to/train-and-eval.md. |
+| `credit_options` | dict[str, Any] | `{}` | Options of the entry's credit estimator, checked against its options when the config loads (keyed's: key, leave_one_out; running's: strata, priors, ...; roles': by_role); `group` takes none. `running`'s `priors` may name a YAML or JSON file, relative to the config file that names it, also as a role's under `roles`. |
 | `workflow_config` | [EntryWorkflowSettings](#entryworkflowsettings) | `{}` | The entry's own training settings, laid over `train.workflow_config` for its training groups: the keys that act on one group or one rollout (EntryWorkflowSettings), such as `group_size`, `min_successful_group_size`, `leave_one_out_baseline` and `rollout_config.max_steps`. A key it leaves out keeps the run's; `null` unsets it. Its rollout settings are also its evaluation's defaults, below the phase's section (eval.workflow_config, inference.workflow), and `eval_overrides.workflow_config` sets what its evaluation rollouts change. `platoon config show` prints each entry's effective settings and where each came from. |
 | `max_staleness` | int \| None | `null` | How many policy versions old the entry's training groups may be and still train (null: the run's, `train.max_staleness`): the stale filter's bound for its groups. At least the run's, which stays the bound on how far rollouts run ahead of training: an entry whose groups take many steps raises its own. Recovery pruning keeps the checkpoints within the largest bound of the run and its entries. |
 | `success_threshold` | float | `1.0` | The lowest reward that counts a training rollout of the entry as a pass, in the per-task statistics and their metrics (platoon.train.task_stats), judged as platoon eval judges success: on the reward the entry's environment scored, before any reward processor. A partial-credit environment sets its own. |
@@ -187,9 +187,12 @@ entry's `package` registers.
 | `on_harness_exit` | [HarnessExitPolicy](#harnessexitpolicy) | `HarnessExitPolicy()` | What a harness that ran out of time or crashed counts as: `{timeout: grade \| exclude, crash: grade \| grade_if_gateway_clean \| exclude}`, or `grade`/`exclude` for both (default: exclude both). |
 | `seed` | int | `0` | Seed of the per-task harness draw and of the entry's task order in a mixture. |
 | `program` | str | `"single"` | The episode program (`@pt.program` name or `module:attr`). |
+| `program_options` | dict[str, Any] | `{}` | The program's options, checked against the options it declares when the config loads (`platoon program show NAME` lists them) and read by the program, parsed with its defaults, as `ep.options`; a program that declares none takes none. A named environment that sets its program may set them too, as the lowest layer of the entry's own, while the entry keeps that program. |
 | `harness_options` | dict[str, Any] | `{}` | The harness's options: a function harness reads them as `ctx.options`; a TOML spec checks them against its `[options]` table and renders them into its launch (`platoon harness show NAME` lists them). |
-| `eval_overrides` | [EvalOverrides](#evaloverrides) | `EvalOverrides()` | What evaluation rollouts change (every split but `train`): `{harness_options: {...}}`, merged over the entry's own, key by key. |
+| `harness_timeout_s` | float \| None | `null` | Optional override for a TOML harness spec's `timeout_s` ceiling (seconds): lets an entry raise or lower the harness cap (e.g. 7200 s for long-horizon science tasks on built-in `openhands@1.54.0.post1`) without forking the spec file. `None` keeps the spec's own `timeout_s`. |
+| `eval_overrides` | [EvalOverrides](#evaloverrides) | `EvalOverrides()` | What evaluation rollouts change (every split but `train`): `{harness_options: {...}, program_options: {...}}`, merged over the entry's own, key by key, and `workflow_config`, laid over the evaluation's settings. |
 | `agents` | [AgentTreeConfig](#agenttreeconfig) | `AgentTreeConfig()` | How the function harness's subagents run. |
+| `web_guard` | dict[str, Any] \| None | `null` | Declarative trajectory safety guard (`platoon.guards.web_guard.WebGuardConfig`): checks runtime egress proxy denials and agent tool calls for blocked hosts, reward tampering, code/repo fetching, or custom patterns. |
 
 <a id="checkpointconfig"></a>
 
@@ -293,14 +296,16 @@ pruned.
 In a training config: `agents`.
 
 `agents:`: which policy each agent samples, for its whole life, and which tools it may call (experimental).
-The root agent samples `policy`; an agent its harness or program opens with a role samples that role's policy,
-and `policy` when `roles` names none for it.  An agent of a role that lists `tools` (the root agent's role is
-`policy`) sees and calls only those, and so does every agent under it but a verifier, which runs under the child
-it judges and is limited by the lists of that child's spawner and its own role's (`verifier`) instead.
+A root agent of the role `policy`, whose entry and program name no other (`environments[].agents.root_role`),
+samples `policy`; every other agent, a root of another role included, samples its role's policy, and `policy`
+when `roles` names none for it.  An agent of a role that lists `tools` (a root agent's role is its entry's root
+role, `policy` without one) sees and calls only those, and so does every agent under it but a verifier, which runs
+under the child it judges and is limited by the lists of that child's spawner and its own role's (`verifier`)
+instead.
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `policy` | str \| None | `null` | The root agent's policy, and that of every role roles leaves out (None: main). |
+| `policy` | str \| None | `null` | The agents' default policy: every root agent of the role policy samples it (one whose entry and program name no other role), whatever roles says, and so does every other agent whose role roles does not bind (None: main). |
 | `roles` | dict[str, [AgentRoleConfig](#agentroleconfig)] | `{}` | The policy and the tools of the agents of each role, by role (the role a harness mints a subagent with, such as `judge`). |
 
 <a id="adamparams"></a>
@@ -364,6 +369,7 @@ Each task is rolled out `group_size` times; a rollout's advantage is its reward 
 | `worker_binding_poll_seconds` | float | `5.0` | How often a worker re-checks the published sampling-client binding. |
 | `worker_unbounded_rollout_budget_seconds` | float | `86400.0` | Child budget of a rollout that no time limit bounds: rollout_config.timeout is null, and its harness has no limit of its own (neither its spec's timeout_s nor the task's own agent time limit), or the rollout is a function, or a function harness's episode program, of the environment's own, whose limits platoon cannot know, or its environment service does not say what it needs beyond the harness (rollout_overhead_s). |
 | `worker_python_env_isolation` | bool | `false` | Wrap the rollout in isolated_rollout_python_environment(). |
+| `worker_nodes` | list[str] | `[]` | Optional multi-node rollout worker endpoints (`local[?slots=N]` or `[tcp://]host:port[?slots=N]`). Empty list falls back to `PLATOON_WORKER_NODES` env var, or local single-node execution when unset. |
 
 <a id="refillconfig"></a>
 
@@ -448,6 +454,7 @@ key merges over the entry's own key of the same name, key by key, and is checked
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `harness_options` | dict[str, Any] | `{}` | Harness options of evaluation rollouts, merged over the entry's `harness_options`. |
+| `program_options` | dict[str, Any] | `{}` | Program options of evaluation rollouts, merged over the entry's `program_options`, key by key. A named environment that sets its program may set them too, beneath these, while the entry keeps that program. |
 | `workflow_config` | [EntryWorkflowSettings](#entryworkflowsettings) | `{}` | The entry's settings for its evaluation rollouts, laid over the evaluation's settings for the entry: the keys of its own workflow_config (EntryWorkflowSettings), such as `group_size` and `rollout_config.max_steps`. They win over the phase's section (eval.workflow_config; platoon eval applies only their rollout_config, over inference.workflow.rollout_config). |
 
 <a id="agenttreeconfig"></a>
@@ -458,10 +465,12 @@ key merges over the entry's own key of the same name, key by key, and is checked
 
 In a training config: `environments.<i>.agents`. In an evaluation config: `environments.<i>.agents`.
 
-How function harnesses' subagents (`ctx.agents.spawn`) run in one environment.
+How one environment's agents run: the role of its root agent, and how function harnesses' subagents
+(`ctx.agents.spawn`) run.
 
 | Key | Type | Default | Description |
 |---|---|---|---|
+| `root_role` | str \| None | `null` | The role of the entry's root agent (experimental; None: the one its program declares, else `policy`), which chooses the policy it samples, its role's in the run's `agents.roles` (else `agents.policy`), and the tools it may call. A root of the role `policy` samples `agents.policy` whatever `agents.roles` says. No root takes `verifier` or `judge`, the roles of the agents platoon opens to judge others. |
 | `max_depth` | int \| None | `null` | Deepest level of the policy tree, the root being 0 (None: unlimited). Verifiers do not count against it: the verifier of a child at `max_depth` runs one level below it and may delegate once more, so with `child_grading: verifier` the tree reaches `max_depth + 2` (`platoon.harness.budget`). |
 | `budget` | "linear" \| "depth_aware" | `"linear"` | `linear`: children draw on their parent's step budget, which reserves `max_steps + 1` per spawn; `depth_aware`: each agent has its own budget. |
 | `child_max_steps` | int | `15` | Step budget of a child whose spawn names none. |
@@ -553,6 +562,7 @@ writes its files, and the default sampling of its model calls.
 | `sampling_precedence` | "request" \| "config" | `"request"` | Which wins when a policy call sets its own sampling parameters. `request` (the default): the call's own. `config`: a policy call samples with inference_params' temperature, top_p and top_k, never with its own (the gateway's defaults stand in for those inference_params leaves unset); with inference_params' max_completion_tokens when set, else its own; and with its own seed and its own stop sequences, by which its harness parses the reply. `aux` and `judge` calls keep their own parameters either way, except the `aux` calls of a harness in a task sandbox, which sample as its policy calls. |
 | `extra` | dict[str, Any] | `{}` | Free-form settings for custom rollouts and harnesses. |
 | `judges` | bool | `true` | Run the model calls that judge agents rather than solve the task: verifier agents and the behavior judges beside them, parent-usage judges, and judge agents and calls. With false none run: a child its environment grades by verifier shares the episode's outcome instead, and a judge agent or call is refused. `platoon eval` sets it from `inference.judges`; a training config may not turn it off. |
+| `stop_on_truncation` | bool | `true` | Stop the rollout immediately and score 0 reward (without running the grader or nudging the harness) if any policy completion hits the completion token limit (`stop_reason == "length"`). The truncated completion is still recorded and remains trainable so the policy learns to avoid hitting the output token limit. |
 
 <a id="stragglerpolicy"></a>
 
@@ -686,7 +696,7 @@ refuses only when no `--renderer` gives one.  A hosted model serves
 | `workflow` | [EvalWorkflowConfig](#evalworkflowconfig) | `EvalWorkflowConfig()` | How the evaluation's rollouts run. |
 | `resume` | bool | `true` | Reuse the rollouts already in output_dir instead of running them again; only ever this policy's, with the same judges setting. |
 | `retry_errored` | bool | `true` | With resume, run again the rollouts that errored. |
-| `judges` | bool | `true` | Run the model calls that judge agents rather than solve the task: verifier agents and the behavior judges beside them, parent-usage judges, and judge agents and calls. With false none run, which saves their latency and cost: a child its environment grades by verifier shares the episode's outcome instead (an entry whose reward_processor or program may read child verdicts is refused unless it sets agents.child_grading: none), and a judge agent or call stops the evaluation (exit 78). Success metrics never depend on judges. |
+| `judges` | bool | `true` | Run the model calls that judge agents rather than solve the task: verifier agents and the behavior judges beside them, parent-usage judges, and judge agents and calls. With false none run, which saves their latency and cost: a child its environment grades by verifier shares the episode's outcome instead (an entry whose reward_processor or program may read child verdicts is refused unless it sets agents.child_grading: none), and a judge agent or call stops the evaluation (exit 78), but not one that a harness in a task sandbox asks for, which is refused with judges on too. Success metrics never depend on judges. |
 | `hosted` | [HostedConfig](#hostedconfig) \| None | `null` | A hosted model to evaluate instead of a Tinker policy: a base URL that speaks each harness's dialect, reached through the model gateway, for evaluation only (null: Tinker). See docs/how-to/evaluate-hosted-models.md. |
 
 <a id="evalworkflowconfig"></a>
@@ -875,8 +885,22 @@ long, and how each conversation is cut and which of its turns train.
 | Estimator | What it does | Options |
 |---|---|---|
 | `group` | The workflow's own credit, as an estimator: each member's datums centered on its baseline from the group's completed root rewards (the group mean, or with the entry's `leave_one_out_baseline` the leave-one-out mean), value for value. An entry without `credit` gets the same credit from the workflow itself. | none |
-| `keyed` | Each agent's rows centered on the mean reward of the group's agents that share its key, any of `task`, `policy`, `role` and `depth`: under `[task, role]` the root agents on the roots' mean and the subagents on the subagents'. Reads agents: the rollout workers tag each row with its agent. | [below](#keyed-options) |
+| `maxrl` | Maximum-likelihood RL group credit: centers each completed member's reward on the group baseline (leave-one-out or group mean) and divides by `max(group_mean, min_mean)` when the group's mean reward is strictly positive (leaving advantages unscaled when the mean is non-positive). | [below](#maxrl-options) |
+| `keyed` | Each agent's rows centered on the mean reward of the group's agents that share its key, any of `task`, `policy`, `role` and `depth`: under `[task, role]` the root agents on the roots' mean and the subagents on the subagents'. An agent whose trajectory names spans trains each call of each of its scored spans on that span's reward less its baseline shared equally by its scored spans, and its other calls on nothing. Reads agents: the rollout workers tag each row with its agent. | [below](#keyed-options) |
 | `reverse_kl` | On-policy distillation: a frozen teacher (a `policies:` entry with `trainable: false`) scores every token the student sampled, and each action token's advantage is `-kl_coef * (student logprob - teacher logprob)`, plus `reward_coef` times the row's reward centered on its member's baseline. The teacher must share the student's tokenizer. | [below](#reverse-kl-options) |
+| `running` | Each scored agent's rows centered on running statistics of the groups that settled before it sampled, for groups of one rollout: `clip((reward - baseline) / scale)`, the baseline its stratum's decayed mean (the task's values of the `strata` columns) shrunk toward its parent stratum's, the scale a decayed root mean square, both read as they were at the version the agent sampled at, and a negative reward never above 0. Reads agents. | [below](#running-options) |
+| `roles` | Each role of an entry's agent trees credited by an estimator of its own, `by_role.<role>.credit` with its options, on a view of the group's agents of that role; a role it does not name trains nothing. Per role, an optional reverse KL term to a frozen policy, scored as `reverse_kl` scores, and an optional share of the advantage mass, held by a positive weight from decayed masses that move as groups settle. Reads agents; a run with an entry under it logs its steps' metrics by role. | [below](#roles-options) |
+
+<a id="maxrl-options"></a>
+
+### `maxrl`'s options
+
+`platoon.train.credit.maxrl.MaxRLOptions`: the keys of `credit_options` under `credit: maxrl`.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `min_mean` | float | `0.05` | Floor on the group's positive mean reward denominator, preventing huge scales on tiny partial rewards. |
+| `leave_one_out` | bool \| None | `null` | Whether to use leave-one-out baselines instead of the group mean (None: follow the entry's `leave_one_out_baseline` workflow setting). |
 
 <a id="keyed-options"></a>
 
@@ -887,7 +911,7 @@ long, and how each conversation is cut and which of its turns train.
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `key` | list[str] | `["task", "policy", "role"]` | What an agent's baseline is keyed by: one or more of task, policy, role and depth, each once. A group holds one task, so task alone keys every agent of the group together. |
-| `leave_one_out` | bool | `false` | Center each agent on the mean of the others of its key, not of all of them (an agent alone in its key gets 0). |
+| `leave_one_out` | bool | `false` | Center each agent on the mean of the others of its key, not of all of them (an agent alone in its key gets 0, and spans that hold all of its credit train against each other, summing to 0). |
 
 <a id="reverse-kl-options"></a>
 
@@ -900,3 +924,76 @@ long, and how each conversation is cut and which of its turns train.
 | `teacher` | str | required | The frozen policy that scores the student's tokens: the id of a policies: entry with trainable: false. |
 | `kl_coef` | float | `1.0` | The weight of the reverse KL term in each token's advantage. |
 | `reward_coef` | float | `0.0` | The weight of the centered reward term (0: distillation alone). |
+
+<a id="running-options"></a>
+
+### `running`'s options
+
+`platoon.train.credit.running.RunningOptions`: the keys of `credit_options` under `credit: running`.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `strata` | list[str] | `[]` | The task columns the baselines are kept by, coarsest first, each once: columns of the entry's tasks, such as a Harbor task's index fields or a dataset loader's columns (not task_id, nor a column of platoon's own). Empty: one baseline for every sample. |
+| `priors` | [`RunningPriors`](#running-priors) \| str \| None | `null` | Where the statistics start: the priors (mean, scale, weight, strata), or the path of a YAML or JSON file that holds them, relative to the config file. None: none, and an agent trains at 0 until the statistics it reads hold 32 settled samples. |
+| `half_life` | float | `4.0` | How many policy versions a settled sample's weight in the baselines takes to halve; in the scale, twice as many. |
+| `shrink` | float | `8.0` | How many samples a stratum's parent's baseline weighs as in the stratum's (0: none, a stratum's own mean). |
+| `clip` | float | `3.0` | The largest advantage, in either sign. |
+| `cap_penalties` | bool | `true` | A negative reward never gets a positive advantage, whatever its stratum's baseline. |
+
+<a id="running-priors"></a>
+
+#### `RunningPriors`
+
+`platoon.train.credit.running.RunningPriors`: the keys of `credit_options.priors` under `credit: running`, or of the YAML or JSON file it names: where the statistics start, each prior as `weight` samples, which decay as samples do.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `mean` | float | required | The prior mean reward of every sample: the root stratum's. |
+| `scale` | float | required | The prior root mean square of the residuals: the scale the first advantages are divided by. |
+| `weight` | float | `16.0` | How many samples each prior weighs as; it decays as samples do. |
+| `strata` | list[[`StratumPrior`](#stratum-prior)] | `[]` | The prior mean rewards of strata, each once. |
+
+<a id="stratum-prior"></a>
+
+#### `StratumPrior`
+
+`platoon.train.credit.running.StratumPrior`: each item of `priors.strata`: one stratum's prior mean reward.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `stratum` | list[str \| int \| float \| bool] | required | The stratum: its values of the strata columns, in order, as many as one or more of them ([masked], or [masked, numeric] for the stratum below it), each as the task's column holds it (a string, a number or a boolean: 3 is the column's 3, true its true). |
+| `mean` | float | required | Its prior mean reward. |
+
+<a id="roles-options"></a>
+
+### `roles`'s options
+
+`platoon.train.credit.roles.RolesOptions`: the keys of `credit_options` under `credit: roles`.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `by_role` | dict[str, [`RoleCredit`](#role-credit)] | required | Each role's credit, by role: a role of the entry's agents (a root's is policy unless its program says otherwise, a child's the role it was minted with). The agents of a role it does not name train nothing. |
+
+<a id="role-credit"></a>
+
+#### `RoleCredit`
+
+`platoon.train.credit.roles.RoleCredit`: each value of `credit_options.by_role` under `credit: roles`: how one role's agents are credited.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `credit` | str | required | The role's estimator, as an entry names its own: one of core's (group, keyed, reverse_kl, running), a name an entry's package registers, or module:Class; not roles. |
+| `options` | dict[str, Any] | `{}` | Its options, as an entry's credit_options would be, checked against its options when the config loads. |
+| `share` | float \| None | `null` | The role's share of the advantage mass its policy's rows of the entry carry, above 0 and below 1, held by a weight on its rows. None: its rows keep the mass its estimator gives them. |
+| `kl` | [`RoleKL`](#role-k-l) \| None | `null` | A reverse KL term on the role's rows (to, coef). None: none. |
+
+<a id="role-k-l"></a>
+
+#### `RoleKL`
+
+`platoon.train.credit.roles.RoleKL`: `by_role.<role>.kl` under `credit: roles`: a reverse KL term on the role's rows, `-coef * (logprob - to's logprob)` on each action token.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `to` | str | required | The frozen policy the role's sampled tokens are compared with: the id of a policies: entry with trainable: false, of the student's tokenizer. |
+| `coef` | float | required | The weight of the term, above 0: each action token's advantage less coef times the reverse KL at it. |

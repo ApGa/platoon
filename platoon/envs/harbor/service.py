@@ -13,7 +13,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from functools import cached_property
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Literal
 
 from platoon.deprecations import removed_hint
 from platoon.envs.gate import DEFAULT_QUEUE_TIMEOUT_S, check_queue_timeout
@@ -86,8 +86,13 @@ from platoon.envs.harbor.tools import DEFAULT_COMMAND_TIMEOUT_S, TOOL_SPECS
 from platoon.envs.harbor.users import hook_users, nobody_problem, phase_users, root_problem, runs_image_user
 from platoon.envs.harbor.views import SessionUsers, root_view, session_users
 from platoon.envs.service import EnvNotPrepared, EnvSetupError, Outcome, PathOption, SessionNeeds
+from platoon.registry import import_from_string
 from platoon.sandbox import (
+    EgressProxy,
+    EnvOverlaySandbox,
     Mount,
+    NetworkPolicy,
+    NetworkPolicyOverride,
     Sandbox,
     SandboxProvider,
     SandboxSpec,
@@ -104,7 +109,7 @@ from platoon.sandbox import (
 )
 from platoon.sandbox._processes import alive_processes, list_processes, start_background
 from platoon.sandbox.host_network_stacks import NO_EXTERNALS, NO_NETWORK, HostNetworkStackProvider, host_network_refusal
-from platoon.sandbox.routes import RouteError
+from platoon.sandbox.routes import EGRESS, RouteError
 from platoon.sandbox.stacks import ExternalService, StackNetwork, StackProvider
 from platoon.sandbox.stacks import Healthcheck as StackHealthcheck
 from platoon.task import Task
@@ -128,6 +133,7 @@ INIT_LOG = "/tmp/platoon-init/init.log"
 NODE_SCOPE_WAIT_S = 600.0
 _SCOPE_VARIABLE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 _REPORTED: set[tuple[str, str]] = set()  # hold-out reports logged by this process: (dataset, eval digest)
+_TASK_CONCURRENT_TOOL = re.compile(r"[A-Za-z_][A-Za-z0-9_]*__[A-Za-z0-9_]+")
 
 
 class HarborEnvironmentService:
@@ -240,6 +246,7 @@ class HarborEnvironmentService:
         "overlays": PathOption(),
         "mounts[].source": PathOption(),
         "node_services.*.binds[].source": PathOption(),
+        "network_policy.blocked_hosts_files": PathOption(),
     }
 
     def __init__(
@@ -262,6 +269,8 @@ class HarborEnvironmentService:
         reward: RewardContract | Mapping[str, Any] | Sequence[str] | str | None = None,
         verifier_classifiers: Any = None,
         agent_timeout_multiplier: float = 1.0,
+        agent_timeout_s: float | None = None,
+        prompt_filter: str | Callable[[str], str] | None = None,
         agent_user: AgentUserPolicy = "refuse",
         verifier_user: VerifierUserPolicy | None = None,
         verifier_provider_options: Mapping[str, Any] | None = None,
@@ -279,13 +288,22 @@ class HarborEnvironmentService:
         sandbox_start_budget_s: float = DEFAULT_SANDBOX_START_BUDGET_S,
         holdout: HoldoutRule | Mapping[str, Any] | None = None,
         stacks: str = "auto",
-        network_policy: str = "task",
+        network_policy: str | Mapping[str, Any] | NetworkPolicyOverride = "task",
         on_sidecar_down: str = "invalid",
         node_services: Mapping[str, Any] | None = None,
     ) -> None:
         concurrent = frozenset([concurrent_tools] if isinstance(concurrent_tools, str) else concurrent_tools)
-        if unknown := sorted(concurrent - {spec.name for spec in TOOL_SPECS}):
-            raise ValueError(f"concurrent_tools names unknown tools {unknown}; the tools are bash, view, write, edit")
+        # Task MCP tools are discovered only when the stack opens. Their
+        # namespaced names may be explicitly opted into the same concurrency
+        # gate as native tools; defaults and exclusive grading remain unchanged.
+        native_tools = {spec.name for spec in TOOL_SPECS}
+        if unknown := sorted(
+            name for name in concurrent if name not in native_tools and not _TASK_CONCURRENT_TOOL.fullmatch(name)
+        ):
+            raise ValueError(
+                f"concurrent_tools names unknown tools {unknown}; expected bash, view, write, edit "
+                "or a namespaced task MCP tool (server__tool)"
+            )
         if not close_timeout_s > 0:
             raise ValueError("close_timeout_s must be positive")
         if isinstance(max_artifact_bytes, bool) or not isinstance(max_artifact_bytes, int) or max_artifact_bytes < 1:
@@ -308,15 +326,25 @@ class HarborEnvironmentService:
             number = isinstance(value, int | float) and not isinstance(value, bool)
             if not (number and math.isfinite(value) and value > 0):
                 raise ValueError(f"{option} must be a positive number, got {value!r}")
+        if agent_timeout_s is not None:
+            number = isinstance(agent_timeout_s, int | float) and not isinstance(agent_timeout_s, bool)
+            if not (number and math.isfinite(agent_timeout_s) and agent_timeout_s > 0):
+                raise ValueError(f"agent_timeout_s must be a positive number or None, got {agent_timeout_s!r}")
+        if isinstance(prompt_filter, str):
+            prompt_filter = import_from_string(prompt_filter)
+        if prompt_filter is not None and not callable(prompt_filter):
+            raise ValueError(f"prompt_filter must be a callable or a module:attr reference, got {prompt_filter!r}")
         for option, value, allowed in (
             ("stacks", stacks, STACK_POLICIES),
-            ("network_policy", network_policy, NETWORK_POLICIES),
             ("on_sidecar_down", on_sidecar_down, SIDECAR_DOWN_POLICIES),
         ):
             if value not in allowed:
                 raise ValueError(f"{option} must be one of {allowed}, got {value!r}")
         self.stacks = stacks
-        self.network_policy = network_policy
+        self.network_policy_override = NetworkPolicyOverride.coerce(network_policy)
+        self.network_policy: str | NetworkPolicyOverride = (
+            network_policy if isinstance(network_policy, str) else self.network_policy_override
+        )
         self.on_sidecar_down = on_sidecar_down
         if node_services and not isinstance(provider, str):
             raise ValueError(
@@ -346,6 +374,8 @@ class HarborEnvironmentService:
         self._holdout_split: HoldoutSplit | None = None
         self.verifier_classifiers = classifier_list(verifier_classifiers)
         self.agent_timeout_multiplier = float(agent_timeout_multiplier)
+        self._agent_timeout_s: float | None = None if agent_timeout_s is None else float(agent_timeout_s)
+        self.prompt_filter: Callable[[str], str] | None = prompt_filter
         self.agent_user: AgentUserPolicy = agent_user
         self.verifier_user: VerifierUserPolicy | None = verifier_user
         self.concurrent_tools = concurrent
@@ -400,6 +430,12 @@ class HarborEnvironmentService:
         """The sandbox provider's name, as the entry names it (``singularity``, ``docker``, ``module:Class``)."""
 
         return self._provider_name()
+
+    @property
+    def provider_options(self) -> dict[str, Any]:
+        """A copy of the entry's ``provider_options`` mapping."""
+
+        return dict(self._provider_options)
 
     @property
     def task_images(self) -> TaskImages:
@@ -679,6 +715,11 @@ class HarborEnvironmentService:
                 f"Harbor task {harbor_task.name!r} is a multi-container stack {problem}; the host-network fallback "
                 "(stacks: host_network) refuses it"
             )
+        if self.uses_egress_proxy(harbor_task):
+            return (
+                f"Harbor task {harbor_task.name!r} filters egress through a network policy "
+                f"(allowlist or blocked_hosts), and {NO_NETWORK}"
+            )
         phases = {"agents": harbor_task.network}
         if harbor_task.verifier_mode == "shared":
             phases["verifier"] = harbor_task.verifier_network
@@ -715,7 +756,11 @@ class HarborEnvironmentService:
         {privileges: false}`` plans them) that the provider would not give (:func:`platoon.sandbox.privilege_refusal`):
         every rollout of theirs would be refused as it opens."""
 
-        if self._locked is None or not names or (refusal := privilege_refusal(self._provider)) is None:
+        if (
+            self._locked is None
+            or not names
+            or (refusal := privilege_refusal(self._provider, self._provider_options)) is None
+        ):
             return
         lock = self._locked.dataset(fetch_allowed=False).lock
         asking = {
@@ -820,9 +865,9 @@ class HarborEnvironmentService:
             raise EnvSetupError("env_config", f"{reached}, and {refusal}")
 
     def _check_networks(self, names: Sequence[str], split: str) -> None:
-        """Refuse tasks that run without a network (``network_mode = "no-network"``, for their agents or their
-        separate verifier) on a provider that would refuse every such sandbox, such as ``singularity`` without
-        ``allow_network_none``, with the options of the sandbox concerned."""
+        """Refuse tasks that run without a direct network (``network_mode = "no-network"``, ``allowlist``, or a
+        service blocklist/override) on a provider that would refuse ``network="none"`` sandboxes, such as
+        ``singularity`` without ``allow_network_none``, with the options of the sandbox concerned."""
 
         refusals = self._network_refusals()
         if not any(refusals.values()):
@@ -833,11 +878,11 @@ class HarborEnvironmentService:
                 harbor_task = self._peek(name)
             except (KeyError, ValueError):  # a refused or unknown task fails on its own when it is opened
                 continue
-            if (refusal := _network_refusal(harbor_task, refusals, self.network_policy)) is not None:
+            if (refusal := self._network_refusal_for(harbor_task, refusals)) is not None:
                 offline[name] = refusal
         if offline:
             shown = ", ".join(list(offline)[:3]) + (f" and {len(offline) - 3} more" if len(offline) > 3 else "")
-            if self.network_policy == "none":  # not the tasks' doing: the policy's
+            if self.network_policy_override.forces_none:  # not the tasks' doing: the policy's
                 raise EnvSetupError(
                     "env_config",
                     f"{len(offline)} of the {len(names)} tasks of split {split!r} run without a network, as the "
@@ -855,6 +900,70 @@ class HarborEnvironmentService:
         """Why the agents' sandboxes, and separate verifiers', would be refused without a network (by phase)."""
 
         return {phase: network_none_refusal(self._provider, options) for phase, options in self._phase_options.items()}
+
+    def effective_network_policy(
+        self,
+        harbor_task: HarborTask,
+        *,
+        phase: Literal["environment", "agent", "verifier"],
+        separate_verifier: bool = False,
+    ) -> NetworkPolicy:
+        """The resolved :class:`~platoon.sandbox.network.NetworkPolicy` for ``phase`` of ``harbor_task``."""
+
+        if phase == "environment":
+            base = harbor_task.environment_network_policy
+        elif phase == "agent":
+            base = harbor_task.agent_network_policy
+        elif separate_verifier and harbor_task.verifier_environment is not None:
+            env = harbor_task.verifier_environment
+            base = env.network_policy or NetworkPolicy(mode="no-network" if env.network == "none" else "public")
+        else:
+            base = harbor_task.verifier_network_policy
+        return self.network_policy_override.resolve(base, phase=phase)
+
+    def uses_egress_proxy(self, harbor_task: HarborTask, *, verifier: bool = False) -> bool:
+        """Whether the sandbox (agents' or separate verifier's) routes egress through a host-side :class:`EgressProxy`.
+
+        Enabled whenever an effective phase policy has an allowlist or blocklist, or when a single-container task
+        transitions between offline and online policies across its ``[environment]``, ``[agent]``, and shared
+        ``[verifier]`` phases.
+        """
+
+        if verifier:
+            return self.effective_network_policy(
+                harbor_task, phase="verifier", separate_verifier=True
+            ).needs_egress_proxy
+        env_policy = self.effective_network_policy(harbor_task, phase="environment")
+        agent_policy = self.effective_network_policy(harbor_task, phase="agent")
+        phases = [env_policy, agent_policy]
+        if harbor_task.verifier_mode == "shared":
+            phases.append(self.effective_network_policy(harbor_task, phase="verifier"))
+        if any(policy.needs_egress_proxy for policy in phases):
+            return True
+        if not harbor_task.is_stack:
+            return any(policy.is_offline for policy in phases) and any(not policy.is_offline for policy in phases)
+        return False
+
+    def _requires_network_none(self, harbor_task: HarborTask, *, verifier: bool = False) -> bool:
+        """Whether the sandbox's ``SandboxSpec.network`` must be ``"none"``."""
+
+        if verifier:
+            policy = self.effective_network_policy(harbor_task, phase="verifier", separate_verifier=True)
+            return policy.is_offline or policy.needs_egress_proxy
+        if harbor_task.is_stack:
+            return self.stack_network(harbor_task, harbor_task.network) == "none"
+        agent_policy = self.effective_network_policy(harbor_task, phase="agent")
+        return agent_policy.is_offline or self.uses_egress_proxy(harbor_task)
+
+    def _network_refusal_for(self, harbor_task: HarborTask, refusals: Mapping[str, str | None]) -> str | None:
+        """Refusal reason when a phase of ``harbor_task`` requires ``network="none"`` on a provider that forbids it."""
+
+        if not harbor_task.is_stack and self._requires_network_none(harbor_task, verifier=False):
+            if refusals["agents"] is not None:
+                return refusals["agents"]
+        if harbor_task.verifier_environment is not None and self._requires_network_none(harbor_task, verifier=True):
+            return refusals["verifier"]
+        return None
 
     def _check_users(self, names: Sequence[str], split: str) -> None:
         """With ``agent_user`` or ``verifier_user`` set to ``honor``, refuse the tasks that could not run as their
@@ -1175,13 +1284,24 @@ class HarborEnvironmentService:
 
     async def get_task(self, task_id: str) -> Task:
         if self._locked is None:
-            return self._lookup(task_id).to_task(task_id)
-        try:  # a task the lock does not list, refuses, or whose cache entry does not match: a config error
             task = self._lookup(task_id).to_task(task_id)
-            task.misc.setdefault(HARBOR_MISC_KEY, {}).update(self._locked.task_misc(task_id))
-        except (KeyError, ValueError) as exc:
-            raise EnvSetupError("env_config", str(exc)) from exc
+        else:
+            try:  # a task the lock does not list, refuses, or whose cache entry does not match: a config error
+                task = self._lookup(task_id).to_task(task_id)
+                task.misc.setdefault(HARBOR_MISC_KEY, {}).update(self._locked.task_misc(task_id))
+            except (KeyError, ValueError) as exc:
+                raise EnvSetupError("env_config", str(exc)) from exc
+        if self.prompt_filter is not None and task.goal is not None:
+            task = replace(task, goal=self.prompt_filter(task.goal))
         return task
+
+    def resolve_agent_timeout_s(self, task_timeout_s: float | None) -> float | None:
+        """Resolve a task's effective agent timeout from ``agent_timeout_s`` (when set) or ``task_timeout_s``."""
+
+        base = self._agent_timeout_s if self._agent_timeout_s is not None else task_timeout_s
+        if base is None:
+            return None
+        return base * self.agent_timeout_multiplier
 
     def agent_timeout_s(self, task_id: str) -> float | None:
         """The task's own time limit for its agent: ``[agent].timeout_sec`` times ``agent_timeout_multiplier``, as
@@ -1239,7 +1359,7 @@ class HarborEnvironmentService:
         hooks = sum(hook.timeout_s for hook in harbor_task.collect)
         verifier = harbor_task.verifier_timeout_s * self.verifier_timeout_multiplier
         overhead = start + hooks + verifier + _GRADING_ALLOWANCE_S + self.close_timeout_s
-        limits = (None if agent is None else agent * self.agent_timeout_multiplier, overhead)
+        limits = (self.resolve_agent_timeout_s(agent), overhead)
         self._task_limits[task_id] = limits
         return limits
 
@@ -1273,8 +1393,8 @@ class HarborEnvironmentService:
                 self._sandbox_spec(harbor_task, rollout_id, verifier=True)  # refused now, not after the agent ran
         except (KeyError, ValueError) as exc:  # a bad task directory (HarborTaskError), unknown id or unset variable
             raise EnvSetupError("env_config", str(exc)) from exc
-        if (refusal := _network_refusal(harbor_task, self._network_refusals(), self.network_policy)) is not None:
-            policy = " (the environment's network_policy: none)" if self.network_policy == "none" else ""
+        if (refusal := self._network_refusal_for(harbor_task, self._network_refusals())) is not None:
+            policy = " (the environment's network_policy: none)" if self.network_policy_override.forces_none else ""
             raise EnvSetupError(
                 "env_config", f"Harbor task {harbor_task.name!r} runs without a network{policy}, and {refusal}"
             )
@@ -1283,15 +1403,26 @@ class HarborEnvironmentService:
         if harbor_task.is_stack:  # its copies of the task's files are its own volumes
             return await self._open_stack(task, harbor_task, spec, rollout_id=rollout_id)
         views: list[Path] = []
+        egress_proxy: EgressProxy | None = None
         try:
+            if self.uses_egress_proxy(harbor_task, verifier=False):
+                env_policy = self.effective_network_policy(harbor_task, phase="environment")
+                egress_proxy = EgressProxy(env_policy, phase="environment")
+                await egress_proxy.start_unix()
+                spec = replace(spec, upstreams={**spec.upstreams, EGRESS: egress_proxy.upstream_url})
             if (main := harbor_task.main) is not None:
                 mounts, views = await sidecars.in_thread(
                     lambda: sidecars.bind_copies(harbor_task, main.binds),
                     undo=lambda made: _remove(made[1]) if made is not None else None,
                 )
                 spec = replace(spec, mounts=[*spec.mounts, *mounts])
-            users, init = await self._start(spec, harbor_task)
+            users, init = await self._start(spec, harbor_task, egress_proxy=egress_proxy)
+            if egress_proxy is not None:
+                agent_policy = self.effective_network_policy(harbor_task, phase="agent")
+                egress_proxy.set_policy(agent_policy, phase="agent")
         except BaseException:
+            if egress_proxy is not None:
+                await asyncio.shield(egress_proxy.stop())
             for view in views:
                 shutil.rmtree(view, ignore_errors=True)
             raise
@@ -1303,6 +1434,7 @@ class HarborEnvironmentService:
             init=init,
             scratch=views,
             users=users,
+            egress_proxy=egress_proxy,
         )
         return HarborSession(self, task, harbor_task, lease, rollout_id=rollout_id)
 
@@ -1332,11 +1464,21 @@ class HarborEnvironmentService:
             # The provider as built, whose capabilities the listing's check could not read before it was.
             raise EnvSetupError("env_config", f"Harbor task {harbor_task.name!r} reaches a node service, and {refusal}")
         init: str | None = None
+        egress_proxy: EgressProxy | None = None
+        sidecar_no_proxy = _sidecar_no_proxy(harbor_task)
 
         async def setup(sandbox: Sandbox) -> None:  # main's preparation, once its dependencies are up
             nonlocal init
+            target: Sandbox = sandbox
+            if egress_proxy is not None:
+                target = EnvOverlaySandbox(
+                    sandbox,
+                    route_name=EGRESS,
+                    extra_no_proxy=sidecar_no_proxy,
+                    egress_proxy=egress_proxy,
+                )
             try:
-                init, _ = await self._prepare(sandbox, harbor_task, spec)  # a stack honors no users
+                init, _ = await self._prepare(target, harbor_task, spec)  # a stack honors no users
             except EnvSetupError:
                 raise
             except Exception as exc:
@@ -1344,6 +1486,11 @@ class HarborEnvironmentService:
 
         scopes = await self._open_scopes(harbor_task)
         try:
+            if self.uses_egress_proxy(harbor_task, verifier=False):
+                env_policy = self.effective_network_policy(harbor_task, phase="environment")
+                egress_proxy = EgressProxy(env_policy, phase="environment")
+                await egress_proxy.start_unix()
+                spec = replace(spec, upstreams={**spec.upstreams, EGRESS: egress_proxy.upstream_url})
             externals = {
                 name: ExternalService(socket=scope.socket, port=scope.spec.port) for name, scope in scopes.items()
             }
@@ -1366,18 +1513,35 @@ class HarborEnvironmentService:
                 if not isinstance(exc, Exception):
                     raise
                 raise EnvSetupError("sidecar_start", str(exc)) from exc
+            if egress_proxy is not None:
+                agent_policy = self.effective_network_policy(harbor_task, phase="agent")
+                egress_proxy.set_policy(agent_policy, phase="agent")
         except BaseException:
+            if egress_proxy is not None:
+                await asyncio.shield(egress_proxy.stop())
             await asyncio.shield(_close_scopes(scopes))
             raise
+        main_sandbox: Sandbox = (
+            EnvOverlaySandbox(
+                stack.main,
+                route_name=EGRESS,
+                extra_no_proxy=sidecar_no_proxy,
+                egress_proxy=egress_proxy,
+            )
+            if egress_proxy is not None
+            else stack.main
+        )
         lease = StackLease(
             stack,
             spec,
+            main=main_sandbox,
             queue_timeout_s=self.queue_timeout_s,
             close_timeout_s=self.close_timeout_s,
             init=init,
             logs=plan.logs,
             task_tools=task_tools,
             scopes=scopes,
+            egress_proxy=egress_proxy,
         )
         return HarborSession(self, task, harbor_task, lease, rollout_id=rollout_id)
 
@@ -1485,11 +1649,16 @@ class HarborEnvironmentService:
 
     def stack_network(self, harbor_task: HarborTask, phase: str) -> StackNetwork:
         """A stack's network in a phase whose network is ``phase`` (``host`` or ``none``): none under
-        ``network_policy: none``, or where every network of its compose file is internal."""
+        ``network_policy: none``, where filtered egress routes through ``EgressProxy``, or where every network of its
+        compose file is internal."""
 
         plan = harbor_task.compose
         egress = plan is None or plan.egress
-        return "egress" if egress and phase != "none" and self.network_policy != "none" else "none"
+        if not egress or self.network_policy_override.forces_none or self.uses_egress_proxy(harbor_task):
+            return "none"
+        if self.network_policy_override.mode == "public":
+            return "egress"
+        return "egress" if phase != "none" else "none"
 
     async def open_verifier(self, harbor_task: HarborTask, *, rollout_id: str) -> tuple[SessionUsers, SandboxSpec]:
         """Start the separate verifier sandbox of a task (:class:`~platoon.envs.harbor.task.VerifierEnvironment`),
@@ -1502,11 +1671,34 @@ class HarborEnvironmentService:
             spec = self._sandbox_spec(harbor_task, rollout_id, verifier=True)
         except (KeyError, ValueError) as exc:
             raise EnvSetupError("env_config", str(exc)) from exc
-        users, _ = await self._start(spec, harbor_task, verifier=True)
+        egress_proxy: EgressProxy | None = None
+        if self.uses_egress_proxy(harbor_task, verifier=True):
+            verifier_policy = self.effective_network_policy(harbor_task, phase="verifier", separate_verifier=True)
+            egress_proxy = EgressProxy(verifier_policy, phase="verifier")
+            await egress_proxy.start_unix()
+            spec = replace(spec, upstreams={**spec.upstreams, EGRESS: egress_proxy.upstream_url})
+        try:
+            users, _ = await self._start(
+                spec,
+                harbor_task,
+                verifier=True,
+                egress_proxy=egress_proxy,
+                stop_proxy_on_sandbox_stop=True,
+            )
+        except BaseException:
+            if egress_proxy is not None:
+                await asyncio.shield(egress_proxy.stop())
+            raise
         return users, spec
 
     async def _start(
-        self, spec: SandboxSpec, harbor_task: HarborTask, *, verifier: bool = False
+        self,
+        spec: SandboxSpec,
+        harbor_task: HarborTask,
+        *,
+        verifier: bool = False,
+        egress_proxy: EgressProxy | None = None,
+        stop_proxy_on_sandbox_stop: bool = False,
     ) -> tuple[SessionUsers, str | None]:
         """Start the task's sandbox (``verifier``: its separate verifier's) and prepare it; who runs what there, and
         the init a main-only compose file gives it ("<pid>:<start time>", or None).  On any failure the sandbox is
@@ -1518,6 +1710,13 @@ class HarborEnvironmentService:
             )
         except Exception as exc:
             raise _start_failure(exc) from exc
+        if egress_proxy is not None:
+            sandbox = EnvOverlaySandbox(
+                sandbox,
+                route_name=EGRESS,
+                egress_proxy=egress_proxy,
+                stop_proxy=stop_proxy_on_sandbox_stop,
+            )
         try:
             init, users = await self._prepare(sandbox, harbor_task, spec, verifier=verifier)
         except BaseException as exc:
@@ -1540,7 +1739,7 @@ class HarborEnvironmentService:
             index=index,
             compose=compose,
             stack_refusal=self.stacks_refusal(),
-            privilege_refusal=privilege_refusal(self._provider),
+            privilege_refusal=privilege_refusal(self._provider, self._provider_options),
             on_host_network=self.stacks == "host_network",
         )
 
@@ -1658,8 +1857,7 @@ class HarborEnvironmentService:
             settings = (environment.network, environment.cpus, environment.memory_mb)
             mounts = [mount for mount in self.mounts if mount.read_only]
         network, cpus, memory_mb = settings
-        if self.network_policy == "none":
-            network = "none"
+        network = "none" if self._requires_network_none(harbor_task, verifier=verifier) else "host"
         labels = {"platoon.env": self.name, "platoon.rollout_id": rollout_id, "platoon.task": harbor_task.name}
         if verifier:
             labels["platoon.role"] = "verifier"
@@ -2014,6 +2212,22 @@ def _network_refusal(harbor_task: HarborTask, refusals: Mapping[str, str | None]
     if verifier is not None and (verifier.network == "none" or policy == "none"):
         return refusals["verifier"]
     return None
+
+
+def _sidecar_no_proxy(harbor_task: HarborTask) -> tuple[str, ...]:
+    """Hostnames of a stack's sidecar and external services that should bypass ``HTTP_PROXY`` inside ``main``."""
+
+    plan = harbor_task.compose
+    if plan is None:
+        return ()
+    hosts: list[str] = []
+    for name, service in plan.services.items():
+        if name != MAIN:
+            hosts.append(name)
+        for alias in getattr(service, "aliases", ()) or ():
+            hosts.append(alias)
+    hosts.extend(plan.external.keys())
+    return tuple(dict.fromkeys(hosts))
 
 
 def _unbound(files: Sequence[FileOp], main: MainService, harbor_task: HarborTask, workdir: str) -> tuple[FileOp, ...]:

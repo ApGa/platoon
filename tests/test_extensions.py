@@ -157,7 +157,7 @@ def test_listing_reads_metadata_and_imports_nothing(acme):
     ]:
         info = rows[(kind, name)]
         assert (info.distribution, info.version, info.status, info.builtin) == ("acme-platoon", "1.4.0", "ok", False)
-        assert info.requires == ("platoon>=0.5,<0.6",)
+        assert info.requires == ("platoon>=0.7,<0.8",)
     assert rows[("harness", "platoon-codeact@1")].builtin
     assert rows[("program", "single@1")].distribution == "platoon"
 
@@ -462,7 +462,7 @@ def test_lock_json_credits_the_harbor_harnesses_to_platoon():
     harnesses = {item["ref"]: item for item in extensions.run_components(config) if item["kind"] == "harness"}
 
     assert {ref: (item["resolved"], item["distribution"], item["entry_point"]) for ref, item in harnesses.items()} == {
-        "openhands": ("openhands@1.54.0.post2", "platoon", None),
+        "openhands": ("openhands@1.54.0.post3", "platoon", None),
         "platoon-oracle": ("platoon-oracle@1", "platoon", None),
         "platoon-noop": ("platoon-noop@1", "platoon", None),
     }

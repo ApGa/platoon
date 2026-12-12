@@ -197,6 +197,9 @@ class WorkflowConfig:
     worker_unbounded_rollout_budget_seconds: float = 24 * 3600.0
     # Wrap the rollout in isolated_rollout_python_environment().
     worker_python_env_isolation: bool = False
+    # Optional multi-node rollout worker endpoints (``local[?slots=N]`` or ``[tcp://]host:port[?slots=N]``).
+    # Empty list falls back to ``PLATOON_WORKER_NODES`` env var, or local single-node execution when unset.
+    worker_nodes: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         gamma = self.depth_level_discount_gamma
@@ -256,6 +259,15 @@ class WorkflowConfig:
             # the others -- breaking their imports and every in-flight MCP
             # bridge launch, which uses sys.executable.
             raise ValueError("worker_python_env_isolation requires rollout_isolation='process'")
+        if not isinstance(self.worker_nodes, (list, tuple)) or not all(
+            isinstance(item, str) for item in self.worker_nodes
+        ):
+            raise ValueError(f"worker_nodes must be a list of endpoint strings, got {self.worker_nodes!r}")
+        self.worker_nodes = list(self.worker_nodes)
+        if self.worker_nodes:
+            from platoon.train.workers.remote import parse_worker_nodes
+
+            parse_worker_nodes(self.worker_nodes)
 
 
 # What an evaluation during training takes from train.workflow_config, unless its own eval.workflow_config sets it
@@ -275,6 +287,7 @@ EVAL_INHERITED_KEYS = (
     "worker_binding_poll_seconds",
     "worker_unbounded_rollout_budget_seconds",
     "worker_python_env_isolation",
+    "worker_nodes",
 )
 # The keys that shape groups, advantages and filters, which keep evaluation's own defaults unless it sets them.
 EVAL_OWN_KEYS = (
@@ -750,12 +763,15 @@ class AgentRoleConfig:
 @dataclass
 class AgentsConfig:
     """``agents:``: which policy each agent samples, for its whole life, and which tools it may call (experimental).
-    The root agent samples ``policy``; an agent its harness or program opens with a role samples that role's policy,
-    and ``policy`` when ``roles`` names none for it.  An agent of a role that lists ``tools`` (the root agent's role is
-    ``policy``) sees and calls only those, and so does every agent under it but a verifier, which runs under the child
-    it judges and is limited by the lists of that child's spawner and its own role's (``verifier``) instead."""
+    A root agent of the role ``policy``, whose entry and program name no other (``environments[].agents.root_role``),
+    samples ``policy``; every other agent, a root of another role included, samples its role's policy, and ``policy``
+    when ``roles`` names none for it.  An agent of a role that lists ``tools`` (a root agent's role is its entry's root
+    role, ``policy`` without one) sees and calls only those, and so does every agent under it but a verifier, which runs
+    under the child it judges and is limited by the lists of that child's spawner and its own role's (``verifier``)
+    instead."""
 
-    # The root agent's policy, and that of every role roles leaves out (None: main).
+    # The agents' default policy: every root agent of the role policy samples it (one whose entry and program name no
+    # other role), whatever roles says, and so does every other agent whose role roles does not bind (None: main).
     policy: str | None = None
     # The policy and the tools of the agents of each role, by role (the role a harness mints a subagent with, such as
     # ``judge``).
@@ -898,7 +914,10 @@ class EvalConfig(TrainEventTriggerConfig):
     # evaluation again only when no earlier start completed it. Ignored, with a warning, when ``every`` is 0.
     at_start: bool = False
     # Rollouts that run at once during an evaluation (None: 256). A group's rollouts start together, so as many whole
-    # groups of workflow_config.group_size run at once as it holds, and it must hold one.
+    # groups of workflow_config.group_size run at once as it holds, and it must hold one. During training, evaluation
+    # rollouts also draw from training's shared rollout permit pool (``train.max_concurrent_rollouts``), so training and
+    # evaluation together never exceed ``train.max_concurrent_rollouts`` while evaluation itself stays capped at
+    # ``eval.max_concurrent_rollouts``.
     max_concurrent_rollouts: int | None = None
     # How evaluation rollouts run. A training config that loads lays the section over ``train.workflow_config``: the
     # keys it leaves out keep training's rollout settings (``rollout_config``, whose ``inference_params`` merge key by

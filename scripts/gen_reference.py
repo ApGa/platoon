@@ -10,7 +10,7 @@
   default and description.
   It ends with core's task samplers, the levels each serves, and ``pass_rate``'s options, core's group admission
   rules, with ``informative``'s options, core's trainers, with the options of each that takes some, and core's
-  credit estimators, with ``keyed``'s options.
+  credit estimators, with the options of each that takes some.
 * ``api.md``: every name ``platoon`` exports (``platoon.__all__``), with its signature and docstring.
 * ``experimental.md``: every name ``platoon.experimental`` exports, the same way.
 
@@ -704,22 +704,55 @@ CREDIT_ESTIMATOR_TEXT: dict[str, str] = {
     "group": "The workflow's own credit, as an estimator: each member's datums centered on its baseline from the "
     "group's completed root rewards (the group mean, or with the entry's `leave_one_out_baseline` the leave-one-out "
     "mean), value for value. An entry without `credit` gets the same credit from the workflow itself.",
+    "maxrl": "Maximum-likelihood RL group credit: centers each completed member's reward on the group baseline "
+    "(leave-one-out or group mean) and divides by `max(group_mean, min_mean)` when the group's mean reward is "
+    "strictly positive (leaving advantages unscaled when the mean is non-positive).",
     "keyed": "Each agent's rows centered on the mean reward of the group's agents that share its key, any of `task`, "
     "`policy`, `role` and `depth`: under `[task, role]` the root agents on the roots' mean and the subagents on the "
-    "subagents'. Reads agents: the rollout workers tag each row with its agent.",
+    "subagents'. An agent whose trajectory names spans trains each call of each of its scored spans on that span's "
+    "reward less its baseline shared equally by its scored spans, and its other calls on nothing. Reads agents: the "
+    "rollout workers tag each row with its agent.",
     "reverse_kl": "On-policy distillation: a frozen teacher (a `policies:` entry with `trainable: false`) scores every "
     "token the student sampled, and each action token's advantage is `-kl_coef * (student logprob - teacher "
     "logprob)`, plus `reward_coef` times the row's reward centered on its member's baseline. The teacher must share "
     "the student's tokenizer.",
+    "running": "Each scored agent's rows centered on running statistics of the groups that settled before it sampled, "
+    "for groups of one rollout: `clip((reward - baseline) / scale)`, the baseline its stratum's decayed mean (the "
+    "task's values of the `strata` columns) shrunk toward its parent stratum's, the scale a decayed root mean square, "
+    "both read as they were at the version the agent sampled at, and a negative reward never above 0. Reads agents.",
+    "roles": "Each role of an entry's agent trees credited by an estimator of its own, `by_role.<role>.credit` with "
+    "its options, on a view of the group's agents of that role; a role it does not name trains nothing. Per role, an "
+    "optional reverse KL term to a frozen policy, scored as `reverse_kl` scores, and an optional share of the "
+    "advantage mass, held by a positive weight from decayed masses that move as groups settle. Reads agents; a run "
+    "with an entry under it logs its steps' metrics by role.",
+}
+# The sections of the option classes an estimator's options hold, below its own: what each is.
+NESTED_OPTION_TEXT: dict[str, str] = {
+    "RunningPriors": "the keys of `credit_options.priors` under `credit: running`, or of the YAML or JSON file it "
+    "names: where the statistics start, each prior as `weight` samples, which decay as samples do.",
+    "StratumPrior": "each item of `priors.strata`: one stratum's prior mean reward.",
+    "RoleCredit": "each value of `credit_options.by_role` under `credit: roles`: how one role's agents are credited.",
+    "RoleKL": "`by_role.<role>.kl` under `credit: roles`: a reverse KL term on the role's rows, "
+    "`-coef * (logprob - to's logprob)` on each action token.",
 }
 
 
 def _credit_estimators(links: Mapping[type, str]) -> list[str]:
     from platoon.train.credit.keyed import KeyedOptions
+    from platoon.train.credit.maxrl import MaxRLOptions
     from platoon.train.credit.registry import BUILTIN_CREDIT_ESTIMATORS
     from platoon.train.credit.reverse_kl import ReverseKLOptions
+    from platoon.train.credit.roles import RoleCredit, RoleKL, RolesOptions
+    from platoon.train.credit.running import RunningOptions, RunningPriors, StratumPrior
 
-    schemas: dict[str, type] = {"keyed": KeyedOptions, "reverse_kl": ReverseKLOptions}
+    # Each estimator's options class, then the option classes they hold, each with a section of its own.
+    schemas: dict[str, tuple[type, ...]] = {
+        "maxrl": (MaxRLOptions,),
+        "keyed": (KeyedOptions,),
+        "reverse_kl": (ReverseKLOptions,),
+        "running": (RunningOptions, RunningPriors, StratumPrior),
+        "roles": (RolesOptions, RoleCredit, RoleKL),
+    }
     lines = [
         "",
         '<a id="credit-estimators"></a>',
@@ -742,21 +775,33 @@ def _credit_estimators(links: Mapping[type, str]) -> list[str]:
             )
         options = f"[below](#{name.replace('_', '-')}-options)" if name in schemas else "none"
         lines.append(f"| `{name}` | {cell(CREDIT_ESTIMATOR_TEXT[name])} | {options} |")
-    for name, schema in schemas.items():
-        lines += [
-            "",
-            f'<a id="{name.replace("_", "-")}-options"></a>',
-            "",
-            f"### `{name}`'s options",
-            "",
-            f"`{schema.__module__}.{schema.__qualname__}`: the keys of `credit_options` under `credit: {name}`.",
-            "",
-            "| Key | Type | Default | Description |",
-            "|---|---|---|---|",
+    for name, (schema, *nested) in schemas.items():
+        anchors = {cls: re.sub(r"(?<!^)(?=[A-Z])", "-", cls.__name__).lower() for cls in nested}
+        held = {**links, **{cls: f"[`{cls.__name__}`](#{anchors[cls]})" for cls in nested}}
+        sections = [
+            (
+                f"{name.replace('_', '-')}-options",
+                f"### `{name}`'s options",
+                schema,
+                f"the keys of `credit_options` under `credit: {name}`.",
+            ),
+            *((anchors[cls], f"#### `{cls.__name__}`", cls, NESTED_OPTION_TEXT[cls.__name__]) for cls in nested),
         ]
-        for item in config_fields(schema):
-            type_text = _config_type_text(item.annotation, links).replace("|", "\\|")
-            lines.append(f"| `{item.name}` | {type_text} | {item.default} | {cell(item.doc)} |")
+        for section, title, cls, text in sections:
+            lines += [
+                "",
+                f'<a id="{section}"></a>',
+                "",
+                title,
+                "",
+                f"`{cls.__module__}.{cls.__qualname__}`: {text}",
+                "",
+                "| Key | Type | Default | Description |",
+                "|---|---|---|---|",
+            ]
+            for item in config_fields(cls):
+                type_text = _config_type_text(item.annotation, held).replace("|", "\\|")
+                lines.append(f"| `{item.name}` | {type_text} | {item.default} | {cell(item.doc)} |")
     return lines
 
 
@@ -795,8 +840,10 @@ API_SECTIONS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     (
         "Episode programs",
         "An episode program decides how one task's rollout runs its agents and grades the result. The default "
-        "program, `single`, runs the environment's harness on the root agent and grades the session.",
-        ("program", "EpisodeContext", "EpisodeProgram"),
+        "program, `single`, runs the environment's harness on the root agent and grades the session. A program may "
+        "declare options, which an environment sets in `program_options`, and a check that refuses, when the config "
+        "loads, an environment it cannot serve.",
+        ("program", "EpisodeContext", "EpisodeProgram", "CheckContext"),
     ),
     (
         "Environments",
