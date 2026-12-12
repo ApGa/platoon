@@ -84,7 +84,7 @@ def test_a_toolchain_that_is_not_built_is_refused_with_what_builds_it(tmp_path, 
     problem = toolchain_problem(spec, ref="openhands")
 
     described = (
-        "harness openhands@1.54.0.post2 runs from the toolchain openhands-1.54.0, which a run never builds, and it is "
+        "harness openhands@1.54.0.post3 runs from the toolchain openhands-1.54.0, which a run never builds, and it is "
         "not "
         f"built there (toolchain root {root})"
     )
@@ -249,6 +249,7 @@ def test_platoon_rollout_refuses_before_any_rollout(tmp_path, monkeypatch, capsy
                 "condenser": "none",
                 "condenser_max_tokens": 0,
                 "reasoning_effort": "default",
+                "allow_token_count_estimate": False,
             }
         }
     }
@@ -294,6 +295,7 @@ def test_platoon_rollout_records_the_options_of_the_split_it_runs(tmp_path, monk
                 "condenser": "none",
                 "condenser_max_tokens": 0,
                 "reasoning_effort": "default",
+                "allow_token_count_estimate": False,
             }
         }
     }

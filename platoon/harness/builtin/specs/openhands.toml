@@ -14,7 +14,7 @@
 # The version is the SDK's; a change to the runner alone bumps a .postN suffix, and so does an option whose new
 # default changes the launch.
 name = "openhands"
-version = "1.54.0.post2"  # .post2: the runner takes a reasoning effort (.post1: its summarizing condenser changed)
+version = "1.54.0.post3"  # .post3: require gateway token counts unless estimates are explicitly allowed
 dialect = "openai_chat"
 timeout_s = 3600
 max_steps = 30  # used when the run sets no step budget; the run's max_steps wins
@@ -62,6 +62,11 @@ type = "str"
 default = "default"
 description = "Sent with each model call as chat_template_kwargs.reasoning_effort, for a chat-template renderer to give the model's template (low, high, ...: what the template takes); default sends none"
 
+[options.allow_token_count_estimate]
+type = "bool"
+default = false
+description = "Allow approximate SDK token counts if gateway counting fails (false: stop the rollout)"
+
 [resources]
 memory_mb = 2048  # the SDK and its terminal, on top of the task's own memory
 
@@ -77,6 +82,7 @@ argv = [
     "--condenser", "{options.condenser}",
     "--condenser-max-tokens", "{options.condenser_max_tokens}",
     "--reasoning-effort", "{options.reasoning_effort}",
+    "--allow-token-count-estimate", "{options.allow_token_count_estimate}",
 ]
 files = { "instruction.md" = "{instruction}" }
 assets = { "run_openhands.py" = "../openhands/run_openhands.py" }
