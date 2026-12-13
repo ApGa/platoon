@@ -4,6 +4,24 @@ What each release of platoon changes. Platoon's version is below 1.0: a minor re
 API, the config format or the command line, and a patch release (0.2.1) only fixes bugs. To stay on one minor
 release, require a range such as `platoon[tinker,ors]>=0.7,<0.8`.
 
+## 0.7.1 (2026-12-13)
+
+### Bug fixes
+
+- **Pass `epoch` to `StatsLogger.log()` in RL and SFT training steps (#126).** Both `TrainStep._log_stats` and
+  `SupervisedTrainer._log` now pass their current `epoch` to `StatsLogger.log()`, restoring `time/epoch` in W&B and
+  the `Epoch N |` header in console stats output.
+- **Require explicit opt-in for approximate OpenHands token counts, with local tokenizer fallback on `HostedGateway`
+  (#43).** Bumped the built-in `openhands` harness spec to `1.54.0.post3` (same `openhands-1.54.0` toolchain). When
+  `condenser_max_tokens > 0`, missing or failed gateway counts (`POST /v1/messages/count_tokens`) now stop the rollout
+  instead of silently falling back to the SDK's `cl100k_base` estimate (with one short retry on transient transport or
+  `408`/`429`/`5xx` errors, and preserved exception chains). Closed providers without a count endpoint can opt into
+  SDK estimates via `harness_options.allow_token_count_estimate: true`. For hosted open-weights servers (vLLM, SGLang)
+  without `/v1/messages/count_tokens`, set `inference.hosted.tokenizer` to a Hugging Face model id or local tokenizer
+  path so `HostedGateway` falls back to exact local chat-template token counting matching training
+  ([Evaluate a hosted model](docs/how-to/evaluate-hosted-models.md),
+  [Sandboxes and Harbor](docs/how-to/sandboxes-and-harbor.md)).
+
 ## 0.7.0 (2026-12-09)
 
 ### New features
