@@ -50,3 +50,42 @@ def test_each_step_logs_the_rows_a_capped_label_s_backlog_skipped_since_the_step
         logged.append((stats["train/batch/skipped_rows"], stats["train/batch/environment/slow/skipped_rows"]))
 
     assert logged == [(2.0, 2.0), (1.0, 1.0), (0.0, 0.0)]
+
+
+def test_each_rl_step_passes_its_epoch_to_the_stats_logger():
+    import tinker
+    import torch
+    from fakes.config import make_config
+    from fakes.loop import loop_state, loop_trainer, run_train_loop
+    from fakes.trainer import StepLog
+
+    datum = tinker.Datum(
+        model_input=tinker.ModelInput.from_ints([1, 2]),
+        loss_fn_inputs={
+            key: tinker.TensorData.from_torch(torch.tensor(values))
+            for key, values in {
+                "advantages": [1.0, 1.0],
+                "mask": [1.0, 1.0],
+                "target_tokens": [2, 3],
+                "logprobs": [-0.1, -0.2],
+                "checkpoint_version": [0],
+            }.items()
+        },
+    )
+    config = make_config(
+        train={
+            "batch_size": 1,
+            "num_minibatches": 1,
+            "num_microbatches": 1,
+            "max_concurrent_rollouts": 1,
+            "workflow_config": {"group_size": 1},
+        },
+        checkpoint={"every": 0, "recovery_every": None},
+    )
+    trainer = loop_trainer(config)
+    state = loop_state(trainer, batches_per_epoch=2)
+    run_train_loop(trainer, state, [[datum], [datum], [datum], [datum]], steps=4)
+
+    assert isinstance(state.stats_logger, StepLog)
+    assert state.stats_logger.epochs == [0, 1, 1, 2]
+    assert state.stats_logger.epochs == [stats["train/epoch"] for stats in state.stats_logger.stats]

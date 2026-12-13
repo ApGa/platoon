@@ -537,3 +537,23 @@ def test_the_experimental_api_names_each_core_trainer():
     import platoon.experimental
 
     assert all(f"``{name}``" in (platoon.experimental.__doc__ or "") for name in registry.CORE_TRAINERS)
+
+
+def test_sft_steps_pass_their_epoch_to_the_stats_logger(tmp_path, data, monkeypatch):
+    from platoon.utils.stats_logger import StatsLogger
+
+    logged: list[tuple[int, int | None, int]] = []
+    monkeypatch.setattr(
+        StatsLogger,
+        "log",
+        lambda self, step, stats, epoch=None, **kwargs: logged.append((step, epoch, stats["train/epoch"])),
+    )
+
+    train(build_config(PlatoonTinkerRLTrainerConfig, sft_settings(tmp_path, data, batch_size=5, num_epochs=2)))
+
+    assert logged == [
+        (1, 0, 0),
+        (2, 1, 1),
+        (3, 1, 1),
+        (4, 2, 2),
+    ]

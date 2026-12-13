@@ -727,9 +727,10 @@ class TrainStep:
         say the step's line."""
 
         context, state = self.context, self.state
+        epoch = state.train_step // state.num_train_batches_per_epoch
         step_stats = state.train_tracker.export(reset=True)
         step_stats["train/step"] = state.train_step
-        step_stats["train/epoch"] = state.train_step // state.num_train_batches_per_epoch
+        step_stats["train/epoch"] = epoch
         step_stats["progress/done_frac"] = state.train_step / context.end_batch
         for lane in context.lanes:
             optimizer = lane.policy.spec.optimizer  # the settings the policy's optimizer steps with
@@ -749,11 +750,11 @@ class TrainStep:
             step_stats.update(pruner.step_metrics())
         for policy, pruner in context.trainer._policy_pruners.items():  # each other trained policy's
             step_stats.update({f"policies/{policy}/{name}": value for name, value in pruner.step_metrics().items()})
-        state.stats_logger.log(step=state.train_step, stats=step_stats)
+        state.stats_logger.log(step=state.train_step, stats=step_stats, epoch=epoch)
 
         logger.info(
             f"Step {state.train_step}/{context.end_batch} | "
-            f"Epoch {state.train_step // state.num_train_batches_per_epoch} | "
+            f"Epoch {epoch} | "
             f"Batch time: {batch_elapsed:.1f}s | "
             f"Datums: {self.tally.total_datums}"
         )
