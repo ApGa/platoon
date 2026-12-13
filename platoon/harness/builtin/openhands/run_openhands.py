@@ -115,6 +115,10 @@ COUNT_TOKENS_PATH = "/messages/count_tokens"
 COUNT_TOKENS_TIMEOUT_S = 60.0
 # Answers that say the gateway gives no token count at all, so the run stops asking.
 NO_COUNT_STATUSES = (404, 405, 501)
+# Transient statuses worth one short retry before giving up on a count call.
+TRANSIENT_COUNT_STATUSES = (408, 429, 500, 502, 503, 504)
+COUNT_TOKENS_RETRIES = 1
+COUNT_TOKENS_RETRY_DELAY_S = 0.05
 # What the agent reads in place of a summary when a condensation dropped events without one (SummarizingCondenser).
 NO_SUMMARY = (
     "Earlier turns of this conversation were removed to keep it within the context window, and no summary of them "
@@ -216,44 +220,65 @@ class GatewayTokenCount:
         self.timeout_s = timeout_s
         self.unsupported: str | None = None  # why the gateway counts none, once it said so
         self.uncounted: str | None = None  # why it gave no count for the first call it gave none for
+        self.last_error: str | None = None  # why the most recent call got no count
+        self._uncounted_reported = False
         self._last: tuple[str, int] | None = None
 
-    def count(self, messages: list[dict], tools: list[dict]) -> int | None:
+    def count(self, messages: list[dict], tools: list[dict], *, report: bool = True) -> int | None:
+        self.last_error = None
         if self.unsupported is not None:
+            self.last_error = self.unsupported
             return None
         body = messages_count_body(messages, tools)
         if body is None:
-            return self._uncounted("the Messages count cannot carry the call")
+            return self._uncounted("the Messages count cannot carry the call", report=report)
         payload = json.dumps(body)
         if self._last is not None and self._last[0] == payload:
             return self._last[1]
         request = urllib.request.Request(self.url, data=payload.encode(), headers=self.headers, method="POST")
-        try:
-            with urllib.request.urlopen(request, timeout=self.timeout_s) as response:
-                status, answer = response.status, response.read()
-        except urllib.error.HTTPError as error:
-            status, answer = error.code, b""
-        except (OSError, http.client.HTTPException) as error:  # unreachable, reset or timed out (URLError: OSError)
-            return self._uncounted(type(error).__name__)
+        status, answer = 0, b""
+        for attempt in range(COUNT_TOKENS_RETRIES + 1):
+            try:
+                with urllib.request.urlopen(request, timeout=self.timeout_s) as response:
+                    status, answer = response.status, response.read()
+            except urllib.error.HTTPError as error:
+                status, answer = error.code, b""
+            except (OSError, http.client.HTTPException) as error:  # unreachable, reset or timed out (URLError: OSError)
+                if attempt < COUNT_TOKENS_RETRIES:
+                    time.sleep(COUNT_TOKENS_RETRY_DELAY_S)
+                    continue
+                return self._uncounted(type(error).__name__, report=report)
+            if status in TRANSIENT_COUNT_STATUSES and attempt < COUNT_TOKENS_RETRIES:
+                time.sleep(COUNT_TOKENS_RETRY_DELAY_S)
+                continue
+            break
         if status in NO_COUNT_STATUSES:
             self.unsupported = f"HTTP {status}"
-            print(
-                f"openhands: the gateway counts no tokens ({self.unsupported})",
-                flush=True,
-            )
+            self.last_error = self.unsupported
+            if report:
+                print(
+                    f"openhands: the gateway counts no tokens ({self.unsupported})",
+                    flush=True,
+                )
             return None
         try:
             tokens = json.loads(answer)["input_tokens"] if status == 200 else None
         except (ValueError, KeyError, TypeError):
             tokens = None
         if not isinstance(tokens, int) or isinstance(tokens, bool) or tokens < 0:
-            return self._uncounted(f"HTTP {status}" if status != 200 else "an answer that is no count")
+            return self._uncounted(
+                f"HTTP {status}" if status != 200 else "an answer that is no count",
+                report=report,
+            )
         self._last = (payload, tokens)
         return tokens
 
-    def _uncounted(self, why: str) -> None:
+    def _uncounted(self, why: str, *, report: bool = True) -> None:
+        self.last_error = why
         if self.uncounted is None:
             self.uncounted = why
+        if report and not self._uncounted_reported:
+            self._uncounted_reported = True
             print(
                 f"openhands: the gateway gave no token count for a call ({why}); "
                 "later calls without a count are not reported",
@@ -288,26 +313,33 @@ class GatewayCounted(LLM):
         add_security_risk_prediction: bool = False,
     ) -> int:
         reason = "mocked tool calls cannot be counted at the gateway"
+        cause: Exception | None = None
         try:
             functions = [
                 tool.to_openai_tool(add_security_risk_prediction=add_security_risk_prediction) for tool in tools or []
             ]
             if not self.should_mock_tool_calls(functions):
                 counter = gateway_token_count(self)
-                counted = counter.count(self.format_messages_for_llm(messages), functions)
+                counted = counter.count(
+                    self.format_messages_for_llm(messages),
+                    functions,
+                    report=self.allow_token_count_estimate,
+                )
                 if counted is not None:
                     return counted
-                reason = counter.unsupported or counter.uncounted or "no count returned"
+                reason = counter.last_error or counter.unsupported or counter.uncounted or "no count returned"
         except Exception as error:
-            reason = type(error).__name__
+            cause = error
+            detail = str(error).strip()
+            reason = f"{type(error).__name__}: {detail}" if detail else type(error).__name__
         if not self.allow_token_count_estimate:
             raise RuntimeError(
                 f"Gateway token count unavailable ({reason}); refusing an SDK estimate for the condenser. "
                 "Restore gateway counting, or explicitly set allow_token_count_estimate=true for approximate counting."
-            )
+            ) from cause
         if not self._estimate_reported:
             print(
-                "openhands: WARNING: using the SDK's approximate token estimate by explicit opt-in; "
+                f"openhands: WARNING: using the SDK's approximate token estimate by explicit opt-in ({reason}); "
                 "the condenser threshold may undercount native tokens",
                 flush=True,
             )

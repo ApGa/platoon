@@ -1965,12 +1965,15 @@ count: it sends the messages and tools of the next call to the gateway's token c
 the count is the length of the prompt the gateway renders, and nothing is recorded. That length is exact for a
 renderer that writes tool results without their tool's name and serializes tool-call arguments itself, as the Qwen
 chat templates do; one that writes either as the call sent it (`kimi_k2`, `gpt_oss`) counts a few tokens off for each
-tool call. A hosted model's gateway forwards the count to its provider. A missing count, failed request or
-unsupported message stops the rollout by default, so a native-token trigger cannot silently become an SDK estimate.
-For providers without a count endpoint, explicitly set `harness_options.allow_token_count_estimate: true` to retain
-approximate counting. The runner records this opt-in in its settings and warns when it uses an estimate. The SDK
-may use `cl100k_base` for an unknown model, substantially undercounting native tokens; this option does not guarantee
-the native-token threshold. Without a token trigger nothing counts tokens.
+tool call. A hosted model's gateway forwards the count to its provider; if an open-weights server (vLLM, SGLang) does
+not serve `/v1/messages/count_tokens`, set `inference.hosted.tokenizer` to the model's Hugging Face id or local
+tokenizer path so the gateway counts prompts locally with the model's chat template (matching training). A missing
+count, failed request or unsupported message stops the rollout by default, so a native-token trigger cannot silently
+become an SDK estimate. For closed providers without a count endpoint or local tokenizer, explicitly set
+`harness_options.allow_token_count_estimate: true` to retain approximate counting. The runner records this opt-in in
+its settings and warns when it uses an estimate. The SDK may use `cl100k_base` for an unknown model, substantially
+undercounting native tokens; this option does not guarantee the native-token threshold. Without a token trigger nothing
+counts tokens.
 
 ### 1. Build the toolchain
 

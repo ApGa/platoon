@@ -13,6 +13,7 @@ each rollout records the policy that made it (:func:`run_provenance`).
 
 from __future__ import annotations
 
+import importlib.util
 import math
 import os
 import re
@@ -250,6 +251,10 @@ class HostedConfig:
     max_concurrent_requests: int | None = None
     # USD per million tokens, for the report's cost (null: the calls are left unpriced).
     pricing: PricingConfig | None = None
+    # Optional Hugging Face model id or local path whose tokenizer and chat template count prompts for
+    # /v1/messages/count_tokens when the hosted server does not serve that route (404, 405 or 501). Needs
+    # transformers installed (platoon[tinker] or transformers); null disables local fallback.
+    tokenizer: str | None = None
 
     def __post_init__(self) -> None:
         if isinstance(self.pricing, Mapping):
@@ -283,6 +288,10 @@ class HostedConfig:
         limit = self.max_concurrent_requests
         if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit < 1):
             raise ValueError(f"inference.hosted.max_concurrent_requests must be a positive integer, got {limit!r}")
+        if self.tokenizer is not None and (not isinstance(self.tokenizer, str) or not self.tokenizer.strip()):
+            raise ValueError(
+                f"inference.hosted.tokenizer must be a non-empty model id or path, or null, got {self.tokenizer!r}"
+            )
 
 
 @dataclass(frozen=True)
@@ -358,6 +367,10 @@ class EvalPolicy:
         name = self.hosted.api_key_env
         if name and not os.environ.get(name, "").strip():
             raise ConfigError(f"inference.hosted: set {name} in the environment, which api_key_env names")
+        if self.hosted.tokenizer and importlib.util.find_spec("transformers") is None:
+            raise ConfigError(
+                "inference.hosted.tokenizer needs transformers installed (install platoon[tinker] or transformers)"
+            )
 
     async def probe(self, dialects: Sequence[str]) -> dict[str, Any] | None:
         """Check a hosted model's base URL, key and model in each of ``dialects`` (the run's, :func:`run_dialects`)
@@ -393,7 +406,7 @@ class EvalPolicy:
                 "renderer": self.renderer_name,
                 "base_url_origin": url_origin(self.base_url or os.environ.get("TINKER_BASE_URL")),
             }
-        return {
+        record: dict[str, Any] = {
             "backend": "hosted",
             "model": self.model_name,
             "base_url_origin": url_origin(self.hosted.base_url),
@@ -401,6 +414,9 @@ class EvalPolicy:
             "max_concurrent_requests": self.hosted.max_concurrent_requests,
             "probe": dict(probe) if probe is not None else None,
         }
+        if self.hosted.tokenizer is not None:
+            record["tokenizer"] = self.hosted.tokenizer
+        return record
 
     def install(self) -> None:
         """Serve the policy from this process: make its gateway the process's default, which rollouts serve.

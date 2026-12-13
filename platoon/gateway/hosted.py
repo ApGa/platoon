@@ -35,6 +35,7 @@ import asyncio
 import base64
 import contextlib
 import email.utils
+import functools
 import json
 import logging
 import os
@@ -79,6 +80,7 @@ PATHS: dict[str, str] = {
     "anthropic_messages": "/messages",
 }
 COUNT_TOKENS_PATH = "/messages/count_tokens"
+NO_COUNT_STATUSES = (404, 405, 501)
 # A request's completion budget in each dialect: what a policy call drops under sampling_precedence: config when the
 # rollout sets max_completion_tokens, which the dialect then adds under its own name.
 _COMPLETION_BUDGETS: dict[str, tuple[str, ...]] = {
@@ -634,15 +636,102 @@ class _NoSampler:
         raise TypeError("A hosted gateway's base URL answers its calls")
 
 
+def _clean_template_messages(messages: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """OpenAI-shaped messages cleaned for Hugging Face ``apply_chat_template`` (text content, dict tool arguments)."""
+
+    cleaned: list[dict[str, Any]] = []
+    for message in messages:
+        out = dict(message)
+        content = out.get("content")
+        if content is None:
+            out["content"] = ""
+        elif isinstance(content, str):
+            out["content"] = content
+        elif isinstance(content, list):
+            parts: list[str] = []
+            for item in content:
+                if isinstance(item, str):
+                    parts.append(item)
+                elif isinstance(item, Mapping) and item.get("type") == "text":
+                    parts.append(str(item.get("text") or ""))
+                else:
+                    raise ValueError("Local token counting only supports text message content")
+            out["content"] = "".join(parts)
+        else:
+            raise ValueError(f"Unsupported message content type for local token counting: {type(content).__name__}")
+
+        raw_calls = out.pop("tool_calls", None)
+        if raw_calls:
+            parsed_calls: list[dict[str, Any]] = []
+            for call in raw_calls:
+                call_dict = dict(call)
+                function = dict(call_dict.get("function") or {})
+                args = function.get("arguments")
+                if args is None or args == "":
+                    function["arguments"] = {}
+                elif isinstance(args, str):
+                    loaded = json.loads(args)
+                    if not isinstance(loaded, Mapping):
+                        raise ValueError("Tool call arguments must be a JSON object")
+                    function["arguments"] = dict(loaded)
+                elif isinstance(args, Mapping):
+                    function["arguments"] = dict(args)
+                else:
+                    raise ValueError(f"Unsupported tool call arguments type: {type(args).__name__}")
+                call_dict["function"] = function
+                parsed_calls.append(call_dict)
+            out["tool_calls"] = parsed_calls
+        cleaned.append(out)
+    return cleaned
+
+
+@functools.lru_cache(maxsize=8)
+def _load_local_token_counter(tokenizer_name: str) -> Callable[[ChatRequest], int]:
+    """Load a Hugging Face tokenizer + chat template for local ``count_tokens`` fallback."""
+
+    try:
+        from transformers import AutoTokenizer
+    except ImportError as exc:
+        raise RuntimeError(
+            "Local token counting requires transformers (install platoon[tinker] or transformers)"
+        ) from exc
+
+    tokenizer = AutoTokenizer.from_pretrained(tokenizer_name)
+    if not getattr(tokenizer, "chat_template", None):
+        raise ValueError(f"Tokenizer {tokenizer_name!r} has no chat_template for local token counting")
+
+    def count(chat_request: ChatRequest) -> int:
+        cleaned = _clean_template_messages(chat_request.messages)
+        tools = list(chat_request.render.tools) if chat_request.render.tools else None
+        template_kwargs = dict(chat_request.render.render_kwargs or {})
+        rendered = tokenizer.apply_chat_template(
+            cleaned,
+            tools=tools,
+            add_generation_prompt=True,
+            tokenize=False,
+            **template_kwargs,
+        )
+        return len(tokenizer.encode(rendered, add_special_tokens=False))
+
+    return count
+
+
 class HostedGateway(ModelGateway):
     """A model gateway over a hosted model at ``settings.base_url`` (see the module docstring).
 
     ``max_concurrent_requests`` is this process's share of the run's request limit (default:
-    ``settings.max_concurrent_requests``, None for no limit).
+    ``settings.max_concurrent_requests``, None for no limit).  When ``settings.tokenizer`` (or ``token_counter``)
+    is given and the hosted server does not serve ``/messages/count_tokens`` (:data:`NO_COUNT_STATUSES`),
+    :meth:`count_tokens` falls back to counting the rendered prompt locally with that tokenizer's chat template.
     """
 
     def __init__(
-        self, settings: HostedSettings, model_name: str, *, max_concurrent_requests: int | None = None
+        self,
+        settings: HostedSettings,
+        model_name: str,
+        *,
+        max_concurrent_requests: int | None = None,
+        token_counter: Callable[[ChatRequest], int] | None = None,
     ) -> None:
         # The stand-ins only satisfy ModelGateway's constructor: a hosted gateway renders and samples nothing.
         super().__init__(
@@ -653,6 +742,10 @@ class HostedGateway(ModelGateway):
         limit = settings.max_concurrent_requests if max_concurrent_requests is None else max_concurrent_requests
         self.max_concurrent_requests = limit
         self._states = _PerLoop(self._loop_state)
+        self._token_counter = token_counter
+        self._tokenizer_name: str | None = getattr(settings, "tokenizer", None)
+        self._provider_lacks_count_tokens = False
+        self._local_count_logged = False
 
     # ------------------------------------------------------------------ what a hosted model does itself
 
@@ -744,20 +837,49 @@ class HostedGateway(ModelGateway):
         agent.record(response, kind=kind)
         return response
 
+    def _count_locally(self, body: Mapping[str, Any]) -> Relay:
+        counter = self._token_counter
+        if counter is None:
+            assert self._tokenizer_name is not None
+            counter = _load_local_token_counter(self._tokenizer_name)
+        chat_request = anthropic.AnthropicMessages().chat_request(body)
+        input_tokens = int(counter(chat_request))
+        return Relay(
+            status=200,
+            content_type="application/json",
+            body=json.dumps({"input_tokens": input_tokens}).encode(),
+        )
+
     async def count_tokens(
         self, agent: AgentSession, body: Mapping[str, Any], query: str, headers: Mapping[str, str]
     ) -> Relay:
         """Forward a Messages ``count_tokens`` request, normalized as a Messages request, and return the provider's
-        reply.  It is not recorded, takes no step and is never counted as a failed call, as with Tinker, where the
-        renderer counts."""
+        reply.  When the provider does not serve ``count_tokens`` (:data:`NO_COUNT_STATUSES`) and a local tokenizer
+        or counter is configured, count the prompt locally instead.  It is not recorded, takes no step and is never
+        counted as a failed call, as with Tinker, where the renderer counts."""
 
         self._ensure_running()
         self._ensure_open(agent)
+        has_local = self._token_counter is not None or self._tokenizer_name is not None
+        if self._provider_lacks_count_tokens and has_local:
+            return await asyncio.to_thread(self._count_locally, body)
         sent = anthropic.hosted_body(body, model=self.model_name, count_tokens=True)
         exchange = await self._exchange("anthropic_messages", COUNT_TOKENS_PATH, query, sent, headers, parse=False)
         relay = exchange.relay()
         if relay is None:
             raise self._error(exchange)
+        if relay.status in NO_COUNT_STATUSES and has_local:
+            self._provider_lacks_count_tokens = True
+            if not self._local_count_logged:
+                self._local_count_logged = True
+                logger.info(
+                    "Hosted provider at %s does not serve %s (HTTP %d); falling back to local tokenizer %s",
+                    url_origin(self.base_url),
+                    COUNT_TOKENS_PATH,
+                    relay.status,
+                    repr(self._tokenizer_name) if self._tokenizer_name else "counter",
+                )
+            return await asyncio.to_thread(self._count_locally, body)
         return relay
 
     async def probe(self, dialects: Sequence[str]) -> dict[str, dict[str, Any]]:

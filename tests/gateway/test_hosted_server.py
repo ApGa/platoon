@@ -254,6 +254,26 @@ def test_count_tokens_is_the_provider_s_and_is_not_recorded(provider):
     assert sent["body"] == {"model": MODEL, "messages": [{"role": "user", "content": "hi"}]}
 
 
+def test_count_tokens_falls_back_to_local_counter_through_server(provider):
+    from tests.gateway.hosted_fakes import Fault, anthropic_error
+
+    provider.faults = [Fault(404, anthropic_error("Not found", kind="not_found_error"))]
+    gateway = HostedGateway(
+        HostedConfig(base_url=provider.base_url, api_key_env=KEY_ENV, max_retries=0),
+        MODEL,
+        token_counter=lambda req: 42 + len(req.messages),
+    )
+
+    async def use(base_url, agent):
+        client = anthropic.AsyncAnthropic(base_url=base_url, api_key=agent.api_key, max_retries=0)
+        counted = await client.messages.count_tokens(model="policy", messages=[{"role": "user", "content": "hi"}])
+        await client.close()
+        return counted
+
+    agent, counted = asyncio.run(serve(gateway, use))
+    assert counted.input_tokens == 43 and agent.calls == []
+
+
 # --------------------------------------------------------------------------- Responses
 
 

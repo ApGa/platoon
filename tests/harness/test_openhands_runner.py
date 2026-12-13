@@ -610,6 +610,48 @@ def test_estimate_opt_in_reaches_agent_and_summarizer(runner, tmp_path):
     assert agent.kwargs["condenser"].kwargs["llm"].allow_token_count_estimate is True
 
 
+@pytest.mark.asyncio
+async def test_strict_count_preserves_cause_and_avoids_fallback_noise(runner, served, capsys):
+    _, base_url, _ = served
+    llm = runner.CountedLLM(model="openai/policy", base_url=base_url, api_key="a-key-of-no-agent")
+    with pytest.raises(RuntimeError, match="HTTP 401"):
+        await asyncio.to_thread(llm.get_token_count, CHAT)
+    assert "later calls without a count are not reported" not in capsys.readouterr().out
+
+    broken = [types.SimpleNamespace(to_openai_tool=lambda **_: 1 / 0)]
+    with pytest.raises(RuntimeError, match="ZeroDivisionError: division by zero") as exc_info:
+        llm.get_token_count(CHAT, broken)
+    assert isinstance(exc_info.value.__cause__, ZeroDivisionError)
+
+
+@pytest.mark.asyncio
+async def test_transient_count_error_retries_once_before_failing(runner):
+    from aiohttp import web
+
+    attempts = 0
+
+    async def count(request):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return web.Response(status=500, text="temporary error")
+        return web.json_response({"input_tokens": 77})
+
+    app = web.Application()
+    app.router.add_post("/v1/messages/count_tokens", count)
+    server = web.AppRunner(app)
+    await server.setup()
+    site = web.TCPSite(server, "127.0.0.1", 0)
+    await site.start()
+    try:
+        host, port = server.addresses[0]
+        llm = runner.CountedLLM(model="openai/policy", base_url=f"http://{host}:{port}/v1", api_key="key")
+        assert await asyncio.to_thread(llm.get_token_count, CHAT) == 77
+        assert attempts == 2
+    finally:
+        await server.cleanup()
+
+
 # --------------------------------------------------------------------------- what the summary call reads
 
 

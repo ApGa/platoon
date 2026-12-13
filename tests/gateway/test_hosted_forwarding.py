@@ -1023,6 +1023,152 @@ def test_count_tokens_is_forwarded_normalized_and_never_recorded(provider):
     assert asyncio.run(go()).status == 404 and failures(agent) == {}  # never a failed call
 
 
+def test_count_tokens_falls_back_to_local_counter_when_provider_lacks_route(provider):
+    seen = []
+
+    def local_counter(chat_request):
+        seen.append(chat_request)
+        return 321 + len(chat_request.messages)
+
+    gateway = HostedGateway(
+        HostedConfig(base_url=provider.base_url, api_key_env=KEY_ENV, max_retries=0),
+        MODEL,
+        token_counter=local_counter,
+    )
+    agent = open_agent(gateway)
+    body = {
+        "model": "anything",
+        "system": "Be brief.",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [{"name": "search", "description": "Find", "input_schema": {"type": "object", "properties": {}}}],
+    }
+
+    async def count_twice():
+        try:
+            first = await gateway.count_tokens(agent, body, "", {"anthropic-version": "2023-06-01"})
+            second = await gateway.count_tokens(agent, body, "", {"anthropic-version": "2023-06-01"})
+            return first, second
+        finally:
+            await gateway.aclose()
+
+    provider.faults = [Fault(404, anthropic_error("Not found", kind="not_found_error"))]
+    first, second = asyncio.run(count_twice())
+
+    assert first.status == 200 and first.json() == {"input_tokens": 323}
+    assert second.status == 200 and second.json() == {"input_tokens": 323}
+    # Provider was probed once and cached as lacking count_tokens; no calls or failures recorded.
+    assert len(provider.calls(COUNT_TOKENS)) == 1
+    assert len(seen) == 2 and seen[0].render.tools is not None
+    assert agent.calls == [] and failures(agent) == {}
+
+
+def test_count_tokens_does_not_fall_back_locally_on_auth_error(provider):
+    called = False
+
+    def local_counter(chat_request):
+        nonlocal called
+        called = True
+        return 10
+
+    gateway = HostedGateway(
+        HostedConfig(base_url=provider.base_url, api_key_env=KEY_ENV, max_retries=0),
+        MODEL,
+        token_counter=local_counter,
+    )
+    agent = open_agent(gateway)
+    provider.faults = [Fault(401, anthropic_error("Unauthorized", kind="authentication_error"))]
+
+    async def go():
+        try:
+            return await gateway.count_tokens(
+                agent, {"model": "x", "messages": [{"role": "user", "content": "hi"}]}, "", {}
+            )
+        finally:
+            await gateway.aclose()
+
+    relay = asyncio.run(go())
+    assert relay.status == 401 and not called
+
+
+def test_local_tokenizer_counter_cleans_messages_and_uses_chat_template(monkeypatch):
+    import sys
+    import types
+
+    from platoon.gateway.hosted import _clean_template_messages, _load_local_token_counter
+
+    cleaned = _clean_template_messages(
+        [
+            {"role": "system", "content": "sys"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "ls", "arguments": '{"p":"."}'}}],
+            },
+            {"role": "tool", "tool_call_id": "c1", "content": [{"type": "text", "text": "ok"}]},
+        ]
+    )
+    assert cleaned[1]["content"] == ""
+    assert cleaned[1]["tool_calls"][0]["function"]["arguments"] == {"p": "."}
+    assert cleaned[2]["content"] == "ok"
+
+    captured: dict[str, Any] = {}
+
+    class FakeTokenizer:
+        chat_template = "fake-template"
+
+        def apply_chat_template(self, messages, *, tools=None, add_generation_prompt=True, tokenize=False, **kwargs):
+            captured["messages"] = messages
+            captured["tools"] = tools
+            captured["kwargs"] = kwargs
+            assert add_generation_prompt is True and tokenize is False
+            return "tok1 tok2 tok3 tok4"
+
+        def encode(self, text, *, add_special_tokens=False):
+            assert add_special_tokens is False
+            return text.split()
+
+    fake_transformers = types.SimpleNamespace(
+        AutoTokenizer=types.SimpleNamespace(from_pretrained=lambda name: FakeTokenizer())
+    )
+    monkeypatch.setitem(sys.modules, "transformers", fake_transformers)
+    _load_local_token_counter.cache_clear()
+    try:
+        from platoon.gateway.dialects.anthropic import AnthropicMessages
+
+        counter = _load_local_token_counter("fake/model")
+        req = AnthropicMessages().chat_request(
+            {
+                "messages": [{"role": "user", "content": "hello"}],
+                "thinking": {"type": "disabled"},
+                "tools": [{"name": "run", "input_schema": {"type": "object", "properties": {}}}],
+            }
+        )
+        assert counter(req) == 4
+        assert captured["kwargs"] == {"enable_thinking": False}
+        assert captured["tools"][0]["function"]["name"] == "run"
+    finally:
+        _load_local_token_counter.cache_clear()
+
+
+def test_hosted_config_tokenizer_validation_and_environment(monkeypatch):
+    import importlib.util
+
+    from platoon.utils.config import ConfigError
+
+    with pytest.raises(ValueError, match="inference.hosted.tokenizer"):
+        HostedConfig(base_url="http://localhost:8000/v1", tokenizer="   ")
+
+    policy = EvalConfig(
+        model_name="Qwen/Qwen3-4B",
+        hosted=HostedConfig(base_url="http://localhost:8000/v1", tokenizer="Qwen/Qwen3-4B"),
+    ).policy()
+    assert policy is not None and policy.lock_record()["tokenizer"] == "Qwen/Qwen3-4B"
+
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: None if name == "transformers" else object())
+    with pytest.raises(ConfigError, match="inference.hosted.tokenizer needs transformers"):
+        policy.check_environment()
+
+
 # --------------------------------------------------------------------------- the probe
 
 
