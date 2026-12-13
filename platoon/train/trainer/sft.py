@@ -220,11 +220,12 @@ class SupervisedTrainer(TrainerBase):
         conversations and tokens, its time and the pruner's; then the step's line."""
 
         step, end = run.clock.step, run.plan.end_step
+        epoch = self._cursor.epoch
         stats = self.train_tracker.export(reset=True)
         if (nll := step_nll(stats, scope=self.train_tracker.name)) is not None:
             stats["train/nll"] = nll
         stats["train/step"] = step
-        stats["train/epoch"] = self._cursor.epoch
+        stats["train/epoch"] = epoch
         stats["progress/done_frac"] = step / end
         stats["optim/lr"] = self._policy().optimizer_params.learning_rate
         stats["train/conversations"] = len(datums)
@@ -234,8 +235,8 @@ class SupervisedTrainer(TrainerBase):
         stats["timing/batch_total"] = seconds
         if self._pruner is not None:
             stats.update(self._pruner.step_metrics())
-        self.stats_logger.log(step=step, stats=stats)
-        logger.info(f"Step {step}/{end} | Epoch {self._cursor.epoch} | Batch time: {seconds:.1f}s")
+        self.stats_logger.log(step=step, stats=stats, epoch=epoch)
+        logger.info(f"Step {step}/{end} | Epoch {epoch} | Batch time: {seconds:.1f}s")
 
     # --- what the hooks share ----------------------------------------------------------------------------------------
 

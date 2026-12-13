@@ -235,11 +235,20 @@ class StepLog(list):
     def __init__(self) -> None:
         super().__init__()
         self.stats: list[dict[str, Any]] = []
+        self.epochs: list[int | None] = []
         self.wandb_run_id: str | None = None
 
-    def log(self, step: int, stats: dict[str, Any], force: bool = False) -> None:
+    def log(
+        self,
+        step: int,
+        stats: dict[str, Any],
+        epoch: int | None = None,
+        prefix: str = "",
+        force: bool = False,
+    ) -> None:
         self.append(step)
         self.stats.append(dict(stats))
+        self.epochs.append(epoch)
 
     def rows(self) -> list[tuple[int, dict[str, Any]]]:
         """Each step logged with its stats, ``(step, stats)``, in order."""
