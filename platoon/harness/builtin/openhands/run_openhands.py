@@ -53,11 +53,11 @@ the gateway reads back into the same chat messages (:func:`messages_count_body`)
 Tinker policy answers with the length of the prompt it would render with the policy's renderer.  That length is
 exact for a renderer that writes tool results without their tool's name and serializes tool-call arguments itself,
 as the Qwen chat templates do; one that writes either as the call sent it (the ``kimi_k2`` and ``gpt_oss``
-renderers) counts a few tokens off for each tool call.  Where the gateway gives no count (a hosted model's provider
-without that route), the SDK's own estimate counts: litellm's token counter, with the ``cl100k_base`` encoding for a
-model it does not know, which is below a Qwen chat template's count by about a tenth on prose and code and by nearly
-half on numbers (Qwen's tokenizers split numbers into single digits).  A prompt the estimate undercounts can then
-pass N, and the overflow fallback still condenses.  Without a token trigger nothing counts tokens, as before.
+renderers) counts a few tokens off for each tool call. A missing count stops the rollout rather than substituting
+the SDK's estimate, which may use cl100k_base for an unknown model and substantially undercount its native tokens.
+Hosted providers without a count endpoint can opt
+into that approximation with ``--allow-token-count-estimate true``; the runner reports the opt-in in its settings
+and warns when it actually uses an estimate. Without a token trigger nothing counts tokens, as before.
 
 ``--reasoning-effort EFFORT``, other than ``default``, sends ``chat_template_kwargs: {"reasoning_effort": EFFORT}``
 with each of the agent's model calls (the LLM's ``litellm_extra_body``, which its condenser's copy keeps, so a
@@ -85,7 +85,7 @@ import traceback
 import urllib.error
 import urllib.request
 import uuid
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING
 
 from openhands.sdk import LLM, Agent, AgentContext, Conversation, TextContent, Tool
 from openhands.sdk.context.condenser import LLMSummarizingCondenser
@@ -115,6 +115,10 @@ COUNT_TOKENS_PATH = "/messages/count_tokens"
 COUNT_TOKENS_TIMEOUT_S = 60.0
 # Answers that say the gateway gives no token count at all, so the run stops asking.
 NO_COUNT_STATUSES = (404, 405, 501)
+# Transient statuses worth one short retry before giving up on a count call.
+TRANSIENT_COUNT_STATUSES = (408, 429, 500, 502, 503, 504)
+COUNT_TOKENS_RETRIES = 1
+COUNT_TOKENS_RETRY_DELAY_S = 0.05
 # What the agent reads in place of a summary when a condensation dropped events without one (SummarizingCondenser).
 NO_SUMMARY = (
     "Earlier turns of this conversation were removed to keep it within the context window, and no summary of them "
@@ -216,47 +220,67 @@ class GatewayTokenCount:
         self.timeout_s = timeout_s
         self.unsupported: str | None = None  # why the gateway counts none, once it said so
         self.uncounted: str | None = None  # why it gave no count for the first call it gave none for
+        self.last_error: str | None = None  # why the most recent call got no count
+        self._uncounted_reported = False
         self._last: tuple[str, int] | None = None
 
-    def count(self, messages: list[dict], tools: list[dict]) -> int | None:
+    def count(self, messages: list[dict], tools: list[dict], *, report: bool = True) -> int | None:
+        self.last_error = None
         if self.unsupported is not None:
+            self.last_error = self.unsupported
             return None
         body = messages_count_body(messages, tools)
         if body is None:
-            return self._uncounted("the Messages count cannot carry the call")
+            return self._uncounted("the Messages count cannot carry the call", report=report)
         payload = json.dumps(body)
         if self._last is not None and self._last[0] == payload:
             return self._last[1]
         request = urllib.request.Request(self.url, data=payload.encode(), headers=self.headers, method="POST")
-        try:
-            with urllib.request.urlopen(request, timeout=self.timeout_s) as response:
-                status, answer = response.status, response.read()
-        except urllib.error.HTTPError as error:
-            status, answer = error.code, b""
-        except (OSError, http.client.HTTPException) as error:  # unreachable, reset or timed out (URLError: OSError)
-            return self._uncounted(type(error).__name__)
+        status, answer = 0, b""
+        for attempt in range(COUNT_TOKENS_RETRIES + 1):
+            try:
+                with urllib.request.urlopen(request, timeout=self.timeout_s) as response:
+                    status, answer = response.status, response.read()
+            except urllib.error.HTTPError as error:
+                status, answer = error.code, b""
+            except (OSError, http.client.HTTPException) as error:  # unreachable, reset or timed out (URLError: OSError)
+                if attempt < COUNT_TOKENS_RETRIES:
+                    time.sleep(COUNT_TOKENS_RETRY_DELAY_S)
+                    continue
+                return self._uncounted(type(error).__name__, report=report)
+            if status in TRANSIENT_COUNT_STATUSES and attempt < COUNT_TOKENS_RETRIES:
+                time.sleep(COUNT_TOKENS_RETRY_DELAY_S)
+                continue
+            break
         if status in NO_COUNT_STATUSES:
             self.unsupported = f"HTTP {status}"
-            print(
-                f"openhands: the gateway counts no tokens ({self.unsupported}), so the condenser counts with the "
-                "SDK's estimate",
-                flush=True,
-            )
+            self.last_error = self.unsupported
+            if report:
+                print(
+                    f"openhands: the gateway counts no tokens ({self.unsupported})",
+                    flush=True,
+                )
             return None
         try:
             tokens = json.loads(answer)["input_tokens"] if status == 200 else None
         except (ValueError, KeyError, TypeError):
             tokens = None
         if not isinstance(tokens, int) or isinstance(tokens, bool) or tokens < 0:
-            return self._uncounted(f"HTTP {status}" if status != 200 else "an answer that is no count")
+            return self._uncounted(
+                f"HTTP {status}" if status != 200 else "an answer that is no count",
+                report=report,
+            )
         self._last = (payload, tokens)
         return tokens
 
-    def _uncounted(self, why: str) -> None:
+    def _uncounted(self, why: str, *, report: bool = True) -> None:
+        self.last_error = why
         if self.uncounted is None:
             self.uncounted = why
+        if report and not self._uncounted_reported:
+            self._uncounted_reported = True
             print(
-                f"openhands: the gateway gave no token count for a call ({why}), so the SDK's estimate counts it; "
+                f"openhands: the gateway gave no token count for a call ({why}); "
                 "later calls without a count are not reported",
                 flush=True,
             )
@@ -277,11 +301,10 @@ def gateway_token_count(llm: LLM) -> GatewayTokenCount:
 
 
 class GatewayCounted(LLM):
-    """The agent's LLM when the condenser has a token trigger: :meth:`get_token_count`, which the condenser counts
-    the agent's prompts with, is the gateway's count of the call the LLM would make with the same messages and tools,
-    and the SDK's own estimate where the gateway gives none (see the module docstring)."""
+    """Count the rendered prompt at the gateway; SDK estimates require an explicit opt-in."""
 
-    failure_reported: ClassVar[bool] = False  # a count that raised is reported once, with its traceback
+    allow_token_count_estimate: bool = False
+    _estimate_reported: bool = PrivateAttr(default=False)
 
     def get_token_count(
         self,
@@ -289,18 +312,38 @@ class GatewayCounted(LLM):
         tools: Sequence[ToolDefinition] | None = None,
         add_security_risk_prediction: bool = False,
     ) -> int:
-        risk = add_security_risk_prediction
+        reason = "mocked tool calls cannot be counted at the gateway"
+        cause: Exception | None = None
         try:
-            functions = [tool.to_openai_tool(add_security_risk_prediction=risk) for tool in tools or []]
+            functions = [
+                tool.to_openai_tool(add_security_risk_prediction=add_security_risk_prediction) for tool in tools or []
+            ]
             if not self.should_mock_tool_calls(functions):
-                counted = gateway_token_count(self).count(self.format_messages_for_llm(messages), functions)
+                counter = gateway_token_count(self)
+                counted = counter.count(
+                    self.format_messages_for_llm(messages),
+                    functions,
+                    report=self.allow_token_count_estimate,
+                )
                 if counted is not None:
                     return counted
-        except Exception:  # a count never stops the agent: the estimate takes over
-            if not GatewayCounted.failure_reported:
-                GatewayCounted.failure_reported = True
-                print("openhands: a token count at the gateway failed; the SDK's estimate counts instead:", flush=True)
-                traceback.print_exc(file=sys.stdout)
+                reason = counter.last_error or counter.unsupported or counter.uncounted or "no count returned"
+        except Exception as error:
+            cause = error
+            detail = str(error).strip()
+            reason = f"{type(error).__name__}: {detail}" if detail else type(error).__name__
+        if not self.allow_token_count_estimate:
+            raise RuntimeError(
+                f"Gateway token count unavailable ({reason}); refusing an SDK estimate for the condenser. "
+                "Restore gateway counting, or explicitly set allow_token_count_estimate=true for approximate counting."
+            ) from cause
+        if not self._estimate_reported:
+            print(
+                f"openhands: WARNING: using the SDK's approximate token estimate by explicit opt-in ({reason}); "
+                "the condenser threshold may undercount native tokens",
+                flush=True,
+            )
+            self._estimate_reported = True
         return super().get_token_count(messages, tools, add_security_risk_prediction)
 
 
@@ -482,6 +525,7 @@ def build_agent(
     condenser: str = "none",
     condenser_max_tokens: int = 0,
     reasoning_effort: str | None = None,
+    allow_token_count_estimate: bool = False,
 ) -> Agent:
     if condenser_max_tokens:  # the trigger counts prompts as the gateway renders them
         llm_class = CountedReplayLLM if replay else CountedLLM
@@ -502,6 +546,7 @@ def build_agent(
         # the SDK serializes the messages as it does for Harbor's adapter (text parts as a list).
         force_string_serializer=True if replay else None,
         **(effort if reasoning_effort else {}),
+        **({"allow_token_count_estimate": allow_token_count_estimate} if condenser_max_tokens else {}),
     )
     tools = [Tool(name=TerminalTool.name), Tool(name=FileEditorTool.name), Tool(name=TaskTrackerTool.name)]
     context = AgentContext(skills=[], load_user_skills=False, load_public_skills=False)
@@ -576,6 +621,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "(runs the summarizing condenser); 0: no token trigger",
     )
     parser.add_argument(
+        "--allow-token-count-estimate",
+        type=_boolean,
+        default=False,
+        metavar="{true,false}",
+        help="allow the SDK's approximate token count when gateway counting fails (default: stop the rollout)",
+    )
+    parser.add_argument(
         "--reasoning-effort",
         default=DEFAULT_EFFORT,
         help="sent with each model call as chat_template_kwargs.reasoning_effort, for the model's chat template "
@@ -605,6 +657,7 @@ def settings(args: argparse.Namespace) -> dict[str, object]:
         "condenser": "llm_summarizing" if args.condenser_max_tokens else args.condenser,
         "condenser_max_tokens": args.condenser_max_tokens,
         "reasoning_effort": args.reasoning_effort,
+        "allow_token_count_estimate": args.allow_token_count_estimate,
     }
 
 
@@ -623,6 +676,7 @@ def main(argv: list[str] | None = None) -> int:
             condenser=args.condenser,
             condenser_max_tokens=args.condenser_max_tokens,
             reasoning_effort=None if args.reasoning_effort == DEFAULT_EFFORT else args.reasoning_effort,
+            allow_token_count_estimate=args.allow_token_count_estimate,
         ),
         workspace=os.getcwd(),
         max_iteration_per_run=args.max_iterations,

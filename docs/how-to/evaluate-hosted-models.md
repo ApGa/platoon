@@ -95,7 +95,10 @@ litellm_proxy:                     # all three dialects, for every provider the 
 
 A hosted model renders its own prompts, so the Tinker rendering settings do not apply: `renderer_name`,
 `model_path`, `renderer_kwargs`, `sample_timeout_seconds` and `context_window_length` are refused with it (exit 78).
-`hosted.timeout_s` bounds each of its HTTP attempts instead.
+`hosted.timeout_s` bounds each of its HTTP attempts instead. If a harness counts tokens (such as `openhands` with
+`condenser_max_tokens > 0`) against a server that does not serve `/v1/messages/count_tokens` (vLLM, SGLang), you can
+set `hosted.tokenizer` to the model's Hugging Face id or local path (with `transformers` installed) so the gateway
+falls back to counting prompts locally with the model's chat template.
 
 The gateway sends the harness's own request, so model settings belong where the request is made. A setting the
 harness does not send, such as a reasoning effort, thinking or a chat template's switch, goes in the harness's

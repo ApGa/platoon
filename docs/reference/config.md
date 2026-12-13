@@ -758,6 +758,7 @@ without token ids, so they serve evaluation and `platoon rollout` only.
 | `max_retries` | int | `6` | Retries of 408, 409, 429 and 5xx replies, connection errors, timeouts, and streams cut off or failed midway, with backoff that honours retry-after: a call makes max_retries + 1 attempts at most. |
 | `max_concurrent_requests` | int \| None | `null` | Requests in flight at once for the whole run (null: no limit). Worker processes (use_subprocesses) split it, so it must be at least their number. |
 | `pricing` | [PricingConfig](#pricingconfig) \| None | `null` | USD per million tokens, for the report's cost (null: the calls are left unpriced). |
+| `tokenizer` | str \| None | `null` | Optional Hugging Face model id or local path whose tokenizer and chat template count prompts for /v1/messages/count_tokens when the hosted server does not serve that route (404, 405 or 501). Needs transformers installed (platoon[tinker] or transformers); null disables local fallback. |
 
 <a id="pricingconfig"></a>
 
