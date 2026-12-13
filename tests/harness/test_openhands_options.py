@@ -34,7 +34,7 @@ def test_one_openhands_harness_replaces_the_three_specs():
     names = {ref.partition("@")[0] for ref in available_harnesses()}
 
     assert "openhands" in names and not names & {"platoon-openhands", "platoon-openhands-eval"}
-    assert [ref for ref in available_harnesses() if ref.startswith("openhands@")] == ["openhands@1.54.0.post3"]
+    assert [ref for ref in available_harnesses() if ref.startswith("openhands@")] == ["openhands@1.54.0.post4"]
     for gone in ("platoon-openhands", "platoon-openhands-eval", "openhands@1.16.0"):
         with pytest.raises(ValueError, match="Unknown harness"):
             get_harness_spec(gone)
@@ -49,6 +49,7 @@ def test_openhands_declares_its_options():
         ("num_retries", "int", 0),
         ("condenser", "str", "none"),
         ("condenser_max_tokens", "int", 0),  # no token trigger: the launch of main
+        ("condenser_max_size", "int", 240),  # the SDK's own event-count trigger
         ("reasoning_effort", "str", "default"),  # none sent: the renderer's own setting
         ("allow_token_count_estimate", "bool", False),
     ]
@@ -56,6 +57,7 @@ def test_openhands_declares_its_options():
     assert (options["num_retries"].min, options["num_retries"].max) == (0, 10)
     assert options["condenser"].allowed == ("none", "llm_summarizing")
     assert (options["condenser_max_tokens"].min, options["condenser_max_tokens"].max) == (0, None)
+    assert (options["condenser_max_size"].min, options["condenser_max_size"].max) == (8, None)
     assert all(option.description for option in options.values())
 
 
@@ -72,6 +74,7 @@ def test_a_training_rollout_runs_the_defaults():
         "--num-retries": "0",
         "--condenser": "none",
         "--condenser-max-tokens": "0",
+        "--condenser-max-size": "240",
         "--reasoning-effort": "default",
         "--allow-token-count-estimate": "false",
     }
@@ -102,6 +105,7 @@ def test_an_evaluation_with_the_adapters_options_runs_from_the_same_toolchain_an
         ({"request_timeout_s": 120}, "--llm-timeout", "120"),
         ({"condenser": "llm_summarizing"}, "--condenser", "llm_summarizing"),
         ({"condenser_max_tokens": 104857}, "--condenser-max-tokens", "104857"),
+        ({"condenser_max_size": 10000}, "--condenser-max-size", "10000"),
         ({"reasoning_effort": "low"}, "--reasoning-effort", "low"),
     ],
 )
@@ -119,6 +123,7 @@ def test_each_option_reaches_the_runner(options, flag, value):
         ({"condenser_max_tokens": -1}, "harness_options.condenser_max_tokens: -1 is below the minimum 0"),
         ({"condenser_max_tokens": 0.8}, "harness_options.condenser_max_tokens: 0.8 is not an int"),
         ({"condenser_max_tokens": True}, "harness_options.condenser_max_tokens: True is not an int"),
+        ({"condenser_max_size": 7}, "harness_options.condenser_max_size: 7 is below the minimum 8"),
         ({"reasoning_effort": 2}, "harness_options.reasoning_effort: 2 is not a str"),
         ({"num_retires": 1}, "harness_options.num_retires: unknown key; did you mean harness_options.num_retries?"),
     ],
@@ -148,7 +153,7 @@ def test_harness_show_lists_the_options(capsys):
     cli.main(["harness", "show", "openhands"])
 
     out = capsys.readouterr().out
-    assert out.startswith("openhands@1.54.0.post3  (spec)\n")
+    assert out.startswith("openhands@1.54.0.post4  (spec)\n")
     assert "toolchain recipe: Python 3.12.14, lock openhands-1.54.0.txt, caches ['tiktoken']" in out
     assert "options (set in an environments entry's harness_options):" in out
     rows = {line.split()[0]: line.split(maxsplit=4)[1:] for line in out.splitlines() if line.startswith("  ")}
