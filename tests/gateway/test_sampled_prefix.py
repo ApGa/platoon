@@ -69,9 +69,20 @@ def test_agent_scoping_and_completion_budget(bpe, gateway, monkeypatch):
     agent.call_kinds["prev"] = "aux"
     assert get(agent) == current
     agent.call_kinds["prev"] = "policy"
-    previous.stop_reason = "length"
+    agent.policy_calls_in_flight = 1
     assert get(agent) == current
-    previous.stop_reason = "stop"
+    agent.policy_calls_in_flight = 0
+    for field, value in (
+        ("stop_reason", "length"),
+        ("parse_success", False),
+        ("unparsed_tool_calls", 1),
+        ("recovered_tool_calls", 1),
+        ("model", "other-model"),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(previous, field, value)
+            assert get(agent) == current
+    assert get(agent) == [4, 0, 1, 7, 3]
     gateway.context_window_length = 1024 + len(current)
     assert get(agent) == current
 
