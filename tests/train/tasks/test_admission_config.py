@@ -166,6 +166,16 @@ def test_the_keys_default_to_all_mode_and_load_at_both_levels(tmp_path):
             "train.refill.when_short: unknown key; not in this release: a short step trains the groups it admitted",
         ),
         (
+            {"refill": {"scale_horizon": "yes"}},
+            [{}],
+            "train.refill.scale_horizon: 'yes' is not a bool",
+        ),
+        (
+            {"refill": {"scale_horizon": None}},
+            [{}],
+            "train.refill.scale_horizon: null is not allowed",
+        ),
+        (
             {"on_stale": "requeue"},
             [{}],
             "train.on_stale: unknown key; not in this release: a stale group is dropped, and under a group admission "
@@ -532,7 +542,7 @@ def test_config_show_with_defaults_says_what_a_run_does(tmp_path, capsys):
     cli.main(["config", "show", str(path), "--defaults"])
     shown = yaml.safe_load(capsys.readouterr().out)
     assert shown["train"]["group_admission"] == "all" and shown["train"]["group_admission_options"] == {}
-    assert shown["train"]["refill"] == {"max_groups_per_step": 3.0}
+    assert shown["train"]["refill"] == {"max_groups_per_step": 3.0, "scale_horizon": True}
 
 
 def test_config_validate_names_an_entry_s_own_rule_when_it_is_not_the_run_s(tmp_path, capsys):

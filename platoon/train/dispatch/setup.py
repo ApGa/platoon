@@ -132,6 +132,7 @@ def _new_dispatcher(source: "RolloutSource", train_dataloader: Any, start_batch:
         fingerprint=fingerprint,
         step=start_batch,
         groups_per_step=source.admissions.cap if source.admissions is not None else None,
+        scale_horizon=source.admissions.choices.scale_horizon if source.admissions is not None else True,
         permit_release=config.train.permit_release,
         **independent,
     )

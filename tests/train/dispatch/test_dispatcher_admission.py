@@ -376,3 +376,111 @@ def test_a_marker_keeps_a_group_s_statistics_not_its_datums():
     assert marker.rollout_stats.groups == 1 and marker.verdict == "uniform"
     assert emptied((_datum(),)) == [] and emptied(None) == []
     assert emptied(_Frozen([_datum()])) == []  # a list that refuses: replaced, never raised
+
+
+# --- admission-rate-aware horizon scaling -----------------------------------------------------------------------------
+
+
+def test_scale_horizon_discounts_running_groups_and_keeps_settled_at_full_weight():
+    """With scale_horizon=True, admission_rate() stays 1.0 until max(batch_size, 8) groups settle, then discounts
+    still-running groups by p while counting settled-admitted (queued) and taken groups at 1.0."""
+
+    async def run():
+        harness = _Harness(_rows(), cap=12, max_staleness=2, batch_size=4, steps=20)
+        d = harness.dispatcher
+        harness.run()
+        await settle()
+        assert len(harness.started) == 12 and d.admission_rate() == 1.0
+
+        # 7 settled (< min_samples=8): rate stays 1.0.
+        for idx in range(7):
+            harness.end(harness.started[idx], admit=(idx < 4))
+        await settle()
+        assert d.admission_rate() == 1.0
+
+        # 8th rejected -> p = 4/8 = 0.5. Dequeue 2 admitted (leaving 2 admitted queued, 2 taken -> 4 settled).
+        harness.end(harness.started[7], admit=False)
+        await settle()
+        assert d.admission_rate() == pytest.approx(0.5)
+        taken = 0
+        while not harness.results.empty() and taken < 2:
+            item, _ = harness.take()
+            taken += item.rejected is None
+        await settle()
+        # Room = 12 - (2 admitted + 2 queued) = 8 -> 16 running groups at p=0.5.
+        assert (d.admitted, d.pipeline - d._running, d._running) == (2, 2, 16)
+        assert d.blocked_shares()["dispatch/horizon_admission_rate"] == pytest.approx(0.5)
+        await harness.close()
+
+    asyncio.run(run())
+
+
+def test_scale_horizon_floor_outage_hold_and_bounds():
+    """Admission rate is floored at batch_size / groups_per_step, ignores hold=True outage rejections, stays
+    unscaled by default (scale_horizon=False), and never expands k=0 or the last step."""
+
+    async def run():
+        # Floor at batch_size / cap = 4/8 = 0.5 under 100% rejections.
+        h_floor = _Harness(_rows(), cap=8, max_staleness=1, batch_size=4, steps=20)
+        h_floor.run()
+        await settle()
+        for idx in range(8):
+            h_floor.end(h_floor.started[idx], admit=False)
+            await settle()
+        assert h_floor.dispatcher.admission_rate() == pytest.approx(0.5)
+        assert h_floor.dispatcher._running == 16
+        await h_floor.close()
+
+        # hold=True (failed/no-datum) rejections neither lower admission_rate() nor start replacements.
+        h_hold = _Harness(_rows(), cap=12, max_staleness=1, batch_size=4, steps=20)
+        h_hold.run()
+        await settle()
+        for idx in range(8):
+            h_hold.end(h_hold.started[idx], admit=False, hold=True)
+        await settle()
+        assert h_hold.dispatcher.admission_rate() == 1.0 and len(h_hold.started) == 8
+        await h_hold.close()
+
+        # Opt-out (scale_horizon=False) stays unscaled and omits the metric.
+        h_off = _Harness(_rows(), cap=12, max_staleness=2, batch_size=4, steps=20, scale_horizon=False)
+        h_off.run()
+        await settle()
+        for idx in range(8):
+            h_off.end(h_off.started[idx], admit=(idx < 4))
+        await settle()
+        while not h_off.results.empty():
+            h_off.take()
+        await settle()
+        assert h_off.dispatcher.admission_rate() == 1.0 and h_off.dispatcher._running == 8
+        assert "dispatch/horizon_admission_rate" not in h_off.dispatcher.blocked_shares()
+        await h_off.close()
+
+        # k=0 and last step (steps=1) stay unscaled even with scale_horizon=True.
+        for kwargs in ({"max_staleness": 0, "steps": 10}, {"max_staleness": 2, "steps": 1}):
+            h = _Harness(_rows(), cap=12, batch_size=4, **kwargs)
+            h.run()
+            await settle()
+            for idx in range(8):
+                h.end(h.started[idx], admit=False)
+                await settle()
+            assert h.dispatcher._running == 4
+            await h.close()
+
+    asyncio.run(run())
+
+
+def test_independent_stepping_horizons_apply_admission_rate():
+    from platoon.train.dispatch.horizons import Horizons
+
+    horizons = Horizons({"main": 2, "aux": 0}, {"main": 4, "aux": 4}, leader="main", steps=10)
+    assert horizons.binding(running=3, rate=0.5) is None
+    assert horizons.binding(running=4, rate=0.5) == "aux"  # bound=0 stays unscaled
+
+    horizons_k = Horizons({"main": 2}, {"main": 4}, leader="main", steps=10)
+    for _ in range(4):
+        horizons_k.queued("main")
+        horizons_k.taken("main")
+    horizons_k.queued("main", 2)  # 4 taken + 2 queued = 6 settled -> room=6 -> 12 running at rate=0.5
+    assert horizons_k.binding(running=11, rate=0.5) is None
+    assert horizons_k.binding(running=12, rate=0.5) == "main"
+    assert horizons_k.binding(running=6, rate=1.0) == "main"
