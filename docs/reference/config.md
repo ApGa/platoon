@@ -384,6 +384,7 @@ In a training config: `train.refill`.
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `max_groups_per_step` | float | `3.0` | The most groups a step under a group admission rule counts, as a multiple of train.batch_size (each group it dequeues, and each marker of a group rejected while it was current): it trains the first batch_size admitted groups, and once it has counted ceil(max_groups_per_step × batch_size) it closes and trains what it admitted. A finite number of at least 1. No null: without a cap, a stretch in which every group is rejected (a pool the policy has solved) would never close a step, so set a large number instead; a step that keeps waiting warns each time its count passes another 10 batches. It bounds what a step counts, not the groups that start while the trainer trains, which the horizon and train.max_concurrent_rollouts bound. No effect when every rule is all (it is still checked when the config loads). |
+| `scale_horizon` | bool | `true` | When true (the default) under a group admission rule at max_staleness >= 1, discount still-running groups in the staleness horizon by the empirical admission rate p (after max(batch_size, 8) settled groups, floored at 1 / max_groups_per_step), keeping settled-admitted, taken, and held failed/no-datum groups at weight 1.0. Set false for strict worst-case group counting. |
 
 <a id="entryworkflowsettings"></a>
 
