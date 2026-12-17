@@ -139,3 +139,34 @@ async def test_recorded_prompt_matches_sampler_across_turns(http, enabled, bpe, 
     finally:
         if http:
             await server.stop()
+
+
+def test_eval_model_bindings_strip_reuse_sampled_prefix():
+    from types import SimpleNamespace
+
+    from platoon.train.workflow.requests import _model_binding, _policy_bindings
+
+    info = SimpleNamespace(
+        model_name="test-model",
+        renderer_name="chat_template",
+        renderer_kwargs={"preserve_thinking": True, "reuse_sampled_prefix": True},
+        llm=SimpleNamespace(model_name="test-model", version=3),
+    )
+    train_wf = SimpleNamespace(
+        model_info=info,
+        sampled_policies={"helper": info},
+        _isolation="inprocess",
+        _binding_path="",
+        config=SimpleNamespace(),
+        stats_scope="train",
+    )
+    eval_wf = SimpleNamespace(**{**train_wf.__dict__, "stats_scope": "eval"})
+
+    assert _model_binding(train_wf, 3).renderer_kwargs["reuse_sampled_prefix"] is True
+    assert _policy_bindings(train_wf)["helper"].renderer_kwargs["reuse_sampled_prefix"] is True
+
+    eval_binding = _model_binding(eval_wf, 3)
+    assert "reuse_sampled_prefix" not in eval_binding.renderer_kwargs
+    assert eval_binding.renderer_kwargs["preserve_thinking"] is True
+    assert "reuse_sampled_prefix" not in _policy_bindings(eval_wf)["helper"].renderer_kwargs
+    assert info.renderer_kwargs["reuse_sampled_prefix"] is True

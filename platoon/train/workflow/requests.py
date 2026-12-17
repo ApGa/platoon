@@ -47,12 +47,15 @@ def _model_binding(workflow: "GroupRolloutWorkflow", checkpoint_version: int) ->
     resolves (and creates) the directory that holds it, for the same reason as the scratch paths in
     ``_build_worker_request``."""
 
-    return model_binding(
+    binding = model_binding(
         workflow.model_info,
         binding_path=workflow._binding_path if workflow._isolation == "process" else "",
         follow_poll_seconds=GroupSettings(workflow.config).worker_binding_poll_seconds,
         checkpoint_version=checkpoint_version,
     )
+    if workflow.stats_scope == "eval":
+        binding.renderer_kwargs.pop("reuse_sampled_prefix", None)
+    return binding
 
 
 def _policy_bindings(workflow: "GroupRolloutWorkflow") -> dict[str, ModelBinding]:
@@ -60,7 +63,7 @@ def _policy_bindings(workflow: "GroupRolloutWorkflow") -> dict[str, ModelBinding
     now, each followed at its own file (``model_binding.<id>.pkl``) by a worker, which ``process`` mode only
     resolves, as :func:`_model_binding`."""
 
-    return {
+    bindings = {
         policy: model_binding(
             info,
             binding_path=binding_path(workflow._ipc_dir(), policy) if workflow._isolation == "process" else "",
@@ -69,6 +72,10 @@ def _policy_bindings(workflow: "GroupRolloutWorkflow") -> dict[str, ModelBinding
         )
         for policy, info in workflow.sampled_policies.items()
     }
+    if workflow.stats_scope == "eval":
+        for binding in bindings.values():
+            binding.renderer_kwargs.pop("reuse_sampled_prefix", None)
+    return bindings
 
 
 def _build_worker_request(workflow: "GroupRolloutWorkflow", data: dict, rollout_number: int) -> RolloutWorkerRequest:

@@ -1863,9 +1863,10 @@ tokenizer with an added EOS token. A changed history, truncation, or unsupported
 rendering. The trainer still requires an exact token prefix. In a trajectory's `misc.model_generations`,
 `reused_prefix_tokens` records the length of the restored prefix only when the gateway changed the encoding.
 
-This can change later model outputs even though the prompt text stays the same. Training-time evaluations
-share the training renderer. Leave the option off when matching a stateless deployment that encodes each
-request from scratch.
+This can change later model outputs even though the prompt text stays the same. Training-time evaluation
+workflows strip `reuse_sampled_prefix` from their model bindings so evaluation stays stateless and matches
+ordinary from-scratch rendering. Leave the option off when training itself must match a stateless deployment
+that encodes each request from scratch.
 
 ## Checkpoints and resume
 

@@ -4,6 +4,17 @@ What each release of platoon changes. Platoon's version is below 1.0: a minor re
 API, the config format or the command line, and a patch release (0.2.1) only fixes bugs. To stay on one minor
 release, require a range such as `platoon[tinker,ors]>=0.7,<0.8`.
 
+## Unreleased
+
+### New features
+
+- **Optional sampled BPE prefix reuse across unchanged turns (`train.renderer_kwargs.reuse_sampled_prefix`).** When
+  enabled on `chat_template` or its presets with a fast byte-level BPE tokenizer, `ModelGateway` reuses the previous
+  turn's exact sampled token IDs whenever the rendered prompt through the end-of-turn token matches byte-for-byte
+  (including added-token positions and completion budget), preventing BPE retokenization boundary drift from breaking
+  multi-turn datum merging. Training-time evaluation bindings strip `reuse_sampled_prefix` so evaluation remains
+  stateless ([Reusing sampled tokens](docs/how-to/train-and-eval.md#reusing-sampled-tokens)).
+
 ## 0.7.1 (2026-12-13)
 
 ### Bug fixes
