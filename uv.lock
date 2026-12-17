@@ -955,11 +955,11 @@ wheels = [
 
 [[package]]
 name = "hpc-sandbox"
-version = "0.7.0"
+version = "0.7.2"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/db/be/de2f2089d28c07ea8f4dfe02716050fb1453c27e39b13894332762c08312/hpc_sandbox-0.7.0.tar.gz", hash = "sha256:0c7b45f4d1a0d8e306a7b7c8f4f8e63063082f2aa4157790b28b20c231b0033e", size = 183901, upload-time = "2026-11-28T08:58:45.628Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/ed/b8/2c533c5b269389886d65e3e7db0afec02680685ac033935dca341b6ef36e/hpc_sandbox-0.7.2.tar.gz", hash = "sha256:ce72a7a1df7278e5e5dbfccd38c3f1d38a0b5932296dd59c589166cb14f8eaf0", size = 197804, upload-time = "2026-12-17T05:42:20.026Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/7e/b5/7b2933839400a186b09f05a14adcdeba3ea88005a34526ff6f9d85f5677f/hpc_sandbox-0.7.0-py3-none-any.whl", hash = "sha256:15b97ca190148a7c485974b031f7df80c0f85f0adfcf3cdd55ee4c02f8c0b7e2", size = 182776, upload-time = "2026-11-28T08:58:44.136Z" },
+    { url = "https://files.pythonhosted.org/packages/7d/7f/5fc81bda21f0d510796ce2ff4dc555d11be3464d72c3308694349720c04a/hpc_sandbox-0.7.2-py3-none-any.whl", hash = "sha256:84a133691669ff3046b30f535a118a8bea72d82e21e14c1618e78c92adc09eec", size = 197147, upload-time = "2026-12-17T05:42:18.745Z" },
 ]
 
 [[package]]
@@ -2253,7 +2253,7 @@ wheels = [
 
 [[package]]
 name = "platoon"
-version = "0.7.1"
+version = "0.7.2"
 source = { editable = "." }
 dependencies = [
     { name = "aiohttp" },
@@ -2311,7 +2311,7 @@ requires-dist = [
     { name = "datasets", specifier = ">=2.21" },
     { name = "datasets", marker = "python_full_version >= '3.14'", specifier = ">=4.4" },
     { name = "dill", marker = "python_full_version >= '3.14'", specifier = ">=0.4" },
-    { name = "hpc-sandbox", marker = "extra == 'hpc'", specifier = ">=0.7.0,<0.8" },
+    { name = "hpc-sandbox", marker = "extra == 'hpc'", specifier = ">=0.7.2,<0.8" },
     { name = "huggingface-hub", specifier = ">=0.25" },
     { name = "ipython", specifier = ">=9.4.0" },
     { name = "jinja2", specifier = ">=3.1" },

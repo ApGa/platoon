@@ -4,29 +4,35 @@ What each release of platoon changes. Platoon's version is below 1.0: a minor re
 API, the config format or the command line, and a patch release (0.2.1) only fixes bugs. To stay on one minor
 release, require a range such as `platoon[tinker,ors]>=0.7,<0.8`.
 
-## Unreleased
+## 0.7.2 (2026-12-17)
 
 ### New features
 
-- **Over-dispatch in-flight groups by empirical admission rate under group admission rules (`train.refill.overdispatch_for_rejections`, default `true`).**
+- **Over-dispatch in-flight groups by empirical admission rate under group admission rules (`train.refill.overdispatch_for_rejections`, default `true`, #130).**
   Under a group admission rule (`train.group_admission != "all"`) at `max_staleness >= 1`, still-running groups are now
   discounted in the staleness horizon by the recent empirical admission rate `p` (warmed up over `max(batch_size, 8)`
   decided-with-datums groups, floored at `1 / max_groups_per_step`, excluding `hold=True` outage failures, and
   resetting to warmup after a checkpoint resume), while settled-admitted, taken, and held failed/no-datum groups keep
   weight `1.0`. Emits `train/dispatch/horizon_admission_rate`; set `train.refill.overdispatch_for_rejections: false`
   for strict worst-case group counting.
-- **Optional sampled BPE prefix reuse across unchanged turns (`train.renderer_kwargs.reuse_sampled_prefix`).** When
-  enabled on `chat_template` or its presets with a fast byte-level BPE tokenizer, `ModelGateway` reuses the previous
-  turn's exact sampled token IDs whenever the rendered prompt through the end-of-turn token matches byte-for-byte
-  (including added-token positions and completion budget), preventing BPE retokenization boundary drift from breaking
-  multi-turn datum merging. Training-time evaluation bindings strip `reuse_sampled_prefix` so evaluation remains
-  stateless ([Reusing sampled tokens](docs/how-to/train-and-eval.md#reusing-sampled-tokens)).
-- **Allow regenerating a specific kept-groups buffer on checkpoint resume (`PLATOON_RESUME_REGENERATE_KEPT_FILE`).**
+- **Optional sampled BPE prefix reuse across unchanged turns (`train.renderer_kwargs.reuse_sampled_prefix`, #129).**
+  When enabled on `chat_template` or its presets with a fast byte-level BPE tokenizer, `ModelGateway` reuses the
+  previous turn's exact sampled token IDs whenever the rendered prompt through the end-of-turn token matches
+  byte-for-byte (including added-token positions and completion budget), preventing BPE retokenization boundary drift
+  from breaking multi-turn datum merging. Training-time evaluation bindings strip `reuse_sampled_prefix` so evaluation
+  remains stateless ([Reusing sampled tokens](docs/how-to/train-and-eval.md#reusing-sampled-tokens)).
+- **Allow regenerating a specific kept-groups buffer on checkpoint resume (`PLATOON_RESUME_REGENERATE_KEPT_FILE`, #131).**
   Setting `PLATOON_RESUME_REGENERATE_KEPT_FILE` to an exact relative kept-groups path (e.g.
   `tasks/kept-s1-recovery-000072.json.gz`) tells `_read_kept_groups` to skip restoring that single checkpoint's kept
   buffer on resume so its outstanding draws are reissued under the updated rollout/gateway runtime while preserving
   model weights, optimizer state, and task draws. Later kept files restore normally; independent policy stepping
   raises `RuntimeError` rather than dropping partial share state.
+- **Add `harness_options.condenser_max_size` to the built-in `openhands` harness (#128).** Bumped the built-in
+  `openhands` harness spec to `1.54.0.post4` (same `openhands-1.54.0` toolchain). Default `240` preserves the SDK's
+  existing event-count trigger; minimum `8`; setting a value above the rollout length leaves only the token trigger
+  (`condenser_max_tokens`).
+- **Require `hpc-sandbox>=0.7.2,<0.8` in `platoon[hpc]`**, picking up CPU affinity pinning (`sched_setaffinity`) for
+  Singularity (without cgroups), enroot, and pod services.
 
 ## 0.7.1 (2026-12-13)
 
