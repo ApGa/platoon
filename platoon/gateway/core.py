@@ -718,6 +718,7 @@ class PreparedCall:
     sampling_params: SamplingParams
     started_at: float
     render_seconds: float
+    reused_prefix_tokens: int = 0
 
 
 # --------------------------------------------------------------------------- response side
@@ -835,6 +836,8 @@ class ChatResponse:
     # The policy version the call sampled (``ModelGateway.version``, or its sampler's own); None when the gateway does
     # not know it, or the call sampled nothing.
     version: int | None = None
+    # Prompt IDs restored from the immediately preceding sample, including its prompt.
+    reused_prefix_tokens: int = 0
 
     @property
     def finish_reason(self) -> FinishReason:
@@ -886,6 +889,7 @@ class ChatResponse:
             "emitted_tool_calls": len(self.tool_calls or []),
             "recovered_tool_calls": self.recovered_tool_calls,
             "unparsed_tool_calls": self.unparsed_tool_calls,
+            **({"reused_prefix_tokens": self.reused_prefix_tokens} if self.reused_prefix_tokens else {}),
         }
 
     def message(self) -> dict[str, Any]:
@@ -1347,6 +1351,47 @@ class ModelGateway:
             return headroom
         return max_tokens
 
+    def prepare_for_agent(self, agent: AgentSession, request: ChatRequest, *, kind: str) -> PreparedCall:
+        """Use only this agent's last sampled turn, and only for an unchanged policy history."""
+        call = self.prepare(request, defaults=agent.sampling_defaults, kind=agent.sampling_kind(kind))
+        if getattr(self.renderer, "reuse_sampled_prefix", False) is not True or kind != "policy":
+            return call
+        if not agent.calls or agent.policy_calls_in_flight:
+            return call
+        last = agent.calls[-1]
+        if (
+            agent.call_kind(last.call_id) != "policy"
+            or last.prompt is None
+            or not last.tokens
+            or last.stop_reason != "stop"
+            or not last.parse_success
+            or last.unparsed_tool_calls
+            or last.recovered_tool_calls
+            or last.model != self.model_name
+        ):
+            return call
+        backend = getattr(self.tokenizer, "backend_tokenizer", None)
+        eos = getattr(self.tokenizer, "eos_token_id", None)
+        if backend is None or not isinstance(eos, int) or last.tokens[-1] != eos:
+            return call
+        from platoon.gateway.sampled_prefix import reuse_prefix
+
+        previous = last.prompt.to_ints() + last.tokens
+        canonical = call.prompt.to_ints()
+        ids = reuse_prefix(backend, eos, previous, canonical)
+        if ids is canonical:
+            return call
+        # Don't turn an otherwise valid request into an overflow or shorten its completion budget.
+        required = max(call.sampling_params.max_tokens or 0, MIN_CONTEXT_HEADROOM_TOKENS)
+        if self.context_window_length is not None and len(ids) + required > self.context_window_length:
+            return call
+        return replace(
+            call,
+            prompt=ModelInput.from_ints(ids),
+            render_seconds=time.perf_counter() - call.started_at,
+            reused_prefix_tokens=len(previous),
+        )
+
     def prepare(
         self, request: ChatRequest, *, defaults: SamplingOverrides | None = None, kind: str = "policy"
     ) -> PreparedCall:
@@ -1420,7 +1465,7 @@ class ModelGateway:
         parse_started = time.perf_counter()
         response = self.parse(call.prompt, result, call.request.render)
         timing = CallTiming(call.started_at, call.render_seconds, sample_seconds, parse_started, time.perf_counter())
-        return replace(response, timing=timing, version=version)
+        return replace(response, timing=timing, version=version, reused_prefix_tokens=call.reused_prefix_tokens)
 
     def parse(
         self, prompt: ModelInput, result: tinker.types.SampleResponse, request: RenderRequest | None = None
@@ -1533,7 +1578,7 @@ class ModelGateway:
             call = request
         else:
             try:
-                call = runtime.prepare(request, defaults=agent.sampling_defaults, kind=agent.sampling_kind(kind))
+                call = runtime.prepare_for_agent(agent, request, kind=kind)
             except ContextWindowExceededError:
                 agent.context_overflows += 1
                 raise

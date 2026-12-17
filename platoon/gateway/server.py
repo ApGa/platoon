@@ -334,9 +334,7 @@ class GatewayServer:
         if isinstance(self.gateway, HostedGateway):
             return await self._forward(request, agent, dialect, body, kind=kind)
         try:
-            call = self.gateway.runtime(agent.policy).prepare(
-                dialect.chat_request(body), defaults=agent.sampling_defaults, kind=agent.sampling_kind(kind)
-            )
+            call = self.gateway.runtime(agent.policy).prepare_for_agent(agent, dialect.chat_request(body), kind=kind)
         except ContextWindowExceededError as exc:
             agent.context_overflows += 1
             return _error_response(dialect, exc)

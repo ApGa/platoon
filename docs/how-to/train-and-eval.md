@@ -1832,6 +1832,7 @@ and `gpt_oss_medium_reasoning`. platoon adds `chat_template`:
 | `preserve_thinking` | unset | Passed to the template when set; a request may override it |
 | `reasoning_effort` | unset | Passed to the template when set; a request may override it through `chat_template_kwargs` (an episode program can so give each rollout its own effort: [Programs over a TOML spec](../tutorials/programs.md#programs-over-a-toml-spec)) |
 | `chat_template_kwargs` | `{}` | Any other template variables |
+| `reuse_sampled_prefix` | false | Keep the previous turn's sampled token IDs when its byte-level BPE history matches exactly. See [Reusing sampled tokens](#reusing-sampled-tokens). |
 | `tool_call_parser` | `auto` | The [tool-call parser](models-and-tool-calling.md#set-the-parser): `auto`, a parser's name, `package.module:attr` or `none` |
 | `reasoning_tags` | `auto` | The reasoning tags, when the model's are not its format's: a pair such as `["<think>", "</think>"]`, or `none` |
 
@@ -1847,6 +1848,25 @@ resolve to the same prompts:
 
 [RFC 0011](../rfcs/0011-checkpoint-export-and-chat-template.md) proposes exporting checkpoints together with the
 chat template they were trained with.
+
+### Reusing sampled tokens
+
+A model can generate the same bytes with different token boundaries. When a harness sends the full message
+history back, encoding it again can break the token prefix that lets the trainer merge consecutive turns.
+To let the gateway keep the previous sample's IDs, set `train.renderer_kwargs.reuse_sampled_prefix: true`
+with `chat_template` or one of its presets.
+
+Before sampling, the gateway checks the current agent's last complete policy turn against the rendered
+prompt through the end-of-turn token. Reuse requires identical bytes, identical added tokens in identical
+positions within those bytes, and space for the original completion budget. It requires a fast byte-level BPE
+tokenizer with an added EOS token. A changed history, truncation, or unsupported tokenizer keeps the normal
+rendering. The trainer still requires an exact token prefix. In a trajectory's `misc.model_generations`,
+`reused_prefix_tokens` records the length of the restored prefix only when the gateway changed the encoding.
+
+This can change later model outputs even though the prompt text stays the same. Training-time evaluation
+workflows strip `reuse_sampled_prefix` from their model bindings so evaluation stays stateless and matches
+ordinary from-scratch rendering. Leave the option off when training itself must match a stateless deployment
+that encodes each request from scratch.
 
 ## Checkpoints and resume
 
