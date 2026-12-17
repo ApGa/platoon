@@ -14,7 +14,7 @@
 # The version is the SDK's; a change to the runner alone bumps a .postN suffix, and so does an option whose new
 # default changes the launch.
 name = "openhands"
-version = "1.54.0.post3"  # .post3: require gateway token counts unless estimates are explicitly allowed
+version = "1.54.0.post4"  # .post4: the runner takes the condenser's event-count trigger
 dialect = "openai_chat"
 timeout_s = 3600
 max_steps = 30  # used when the run sets no step budget; the run's max_steps wins
@@ -57,6 +57,12 @@ default = 0
 min = 0
 description = "Condense when a prompt would pass this many tokens, as the gateway counts them (0: none); above 0 runs llm_summarizing"
 
+[options.condenser_max_size]
+type = "int"
+default = 240
+min = 8
+description = "Condense when the conversation holds more than this many events (the SDK's event-count trigger); a value no rollout reaches leaves only the token trigger"
+
 [options.reasoning_effort]
 type = "str"
 default = "default"
@@ -81,6 +87,7 @@ argv = [
     "--num-retries", "{options.num_retries}",
     "--condenser", "{options.condenser}",
     "--condenser-max-tokens", "{options.condenser_max_tokens}",
+    "--condenser-max-size", "{options.condenser_max_size}",
     "--reasoning-effort", "{options.reasoning_effort}",
     "--allow-token-count-estimate", "{options.allow_token_count_estimate}",
 ]

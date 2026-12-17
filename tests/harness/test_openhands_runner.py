@@ -196,6 +196,7 @@ def test_the_defaults_are_the_training_settings(runner, tmp_path):
         "num_retries": 0,
         "condenser": "none",
         "condenser_max_tokens": 0,
+        "condenser_max_size": 240,
         "reasoning_effort": "default",
         "allow_token_count_estimate": False,
     }
@@ -213,6 +214,8 @@ def test_the_flags_take_what_the_spec_renders(runner, tmp_path):
         "llm_summarizing",
         "--condenser-max-tokens",
         "104857",
+        "--condenser-max-size",
+        "10000",
         "--reasoning-effort",
         "low",
     ]
@@ -226,6 +229,7 @@ def test_the_flags_take_what_the_spec_renders(runner, tmp_path):
         "llm_summarizing",
     )
     assert args.condenser_max_tokens == 104857 and args.reasoning_effort == "low"
+    assert args.condenser_max_size == 10000
 
 
 @pytest.mark.parametrize(
@@ -238,6 +242,7 @@ def test_the_flags_take_what_the_spec_renders(runner, tmp_path):
         ["--llm-timeout", "0"],
         ["--condenser-max-tokens", "-1"],
         ["--condenser-max-tokens", "0.8"],  # a token count, not a share of the context window
+        ["--condenser-max-size", "7"],  # the condenser keeps the first 2 events and needs room after them
         ["--no-reasoning-replay"],  # the old spelling, gone with platoon-openhands-eval
         ["--reasoning-effort", " "],  # an effort is a word the template takes, or default
     ],
@@ -328,6 +333,7 @@ def test_main_reports_its_settings_first_and_runs_the_conversation_with_them(run
             "num_retries": 2,
             "condenser": "none",
             "condenser_max_tokens": 0,
+            "condenser_max_size": 240,
             "reasoning_effort": "default",
             "allow_token_count_estimate": False,
         }
@@ -370,6 +376,38 @@ def test_a_token_trigger_runs_the_summarizing_condenser_with_it(runner, condense
     assert "extra_headers" not in llm.settings
     monkeypatch.setenv("LLM_API_KEY", "agent-key")  # the first agent took it out of the environment
     assert type(runner.build_agent(300, replay=False, condenser_max_tokens=8192).kwargs["llm"]) is runner.CountedLLM
+
+
+# --------------------------------------------------------------------------- the event-count trigger
+
+
+def test_the_default_event_count_leaves_the_sdks_own_trigger(runner):
+    agent = runner.build_agent(3600, condenser="llm_summarizing", condenser_max_size=240)
+
+    assert agent.kwargs["condenser"].kwargs.keys() == {"llm"}  # the condenser of main: the SDK's 240
+
+
+def test_an_event_count_sets_the_condensers_trigger_beside_the_token_trigger(runner):
+    agent = runner.build_agent(3600, condenser_max_tokens=104857, condenser_max_size=10000)
+
+    condenser = agent.kwargs["condenser"]
+    assert {key: value for key, value in condenser.kwargs.items() if key != "llm"} == {
+        "max_tokens": 104857,
+        "max_size": 10000,
+    }
+
+
+def test_an_event_count_alone_runs_no_condenser(runner):
+    assert runner.build_agent(3600, condenser_max_size=10000).kwargs["condenser"] is None  # --condenser none
+
+
+def test_main_runs_the_agent_with_the_event_count_it_reports(runner, tmp_path, capsys):
+    code = runner.main(required(tmp_path) + ["--condenser-max-tokens", "104857", "--condenser-max-size", "10000"])
+
+    reported = json.loads(capsys.readouterr().out.splitlines()[0].removeprefix("openhands: settings "))
+    assert code == runner.EXIT_FINISHED and reported["condenser_max_size"] == 10000
+    (conversation,) = CONVERSATIONS
+    assert conversation.kwargs["agent"].kwargs["condenser"].kwargs["max_size"] == 10000
 
 
 def test_main_runs_the_agent_with_the_token_trigger_it_reports(runner, tmp_path, capsys):

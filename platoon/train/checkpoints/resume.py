@@ -8,6 +8,7 @@ source calls ``_restore_dispatch`` as it resumes; the steps below it call the ot
 """
 
 import logging
+import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -37,6 +38,11 @@ if TYPE_CHECKING:
     from platoon.train.dispatch.source import RolloutSource
 
 logger = logging.getLogger(__name__)
+
+# A one-checkpoint runtime migration: regenerate only this exact saved buffer.
+# Later checkpoints keep their normal exact-resume behavior. Set only after
+# validating the old checkpoint; never edit its ledger or serialized state.
+REGENERATE_KEPT_FILE_ENV = "PLATOON_RESUME_REGENERATE_KEPT_FILE"
 
 
 def _resume_policy_counters(resume_info, num_minibatches: int) -> tuple[int, int]:
@@ -395,6 +401,18 @@ def _read_kept_groups(source: "RolloutSource", record: Any) -> dict[tuple[int, i
     share."""
 
     if not isinstance(record, Mapping):
+        return {}
+    regenerate = os.environ.get(REGENERATE_KEPT_FILE_ENV)
+    if regenerate and record.get("file") == regenerate:
+        if source.ledger is not None:
+            raise RuntimeError("Regenerating kept groups is not supported for independently trained policy shares")
+        logger.warning(
+            "Regenerating uncommitted groups from %s under the updated rollout runtime; preserving the "
+            "checkpoint, optimizer, auxiliary state and saved task draws. Later kept files restore normally.",
+            regenerate,
+        )
+        # read_resume_plan classifies these outstanding draws as reissue instead
+        # of kept; their saved pool rows, positions and sampler state still apply.
         return {}
     try:
         kept = read_kept(source.run_dir, record)
