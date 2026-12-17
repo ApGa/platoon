@@ -4,6 +4,17 @@ What each release of platoon changes. Platoon's version is below 1.0: a minor re
 API, the config format or the command line, and a patch release (0.2.1) only fixes bugs. To stay on one minor
 release, require a range such as `platoon[tinker,ors]>=0.7,<0.8`.
 
+## Unreleased
+
+### New features
+
+- **Allow regenerating a specific kept-groups buffer on checkpoint resume (`PLATOON_RESUME_REGENERATE_KEPT_FILE`).**
+  Setting `PLATOON_RESUME_REGENERATE_KEPT_FILE` to an exact relative kept-groups path (e.g.
+  `tasks/kept-s1-recovery-000072.json.gz`) tells `_read_kept_groups` to skip restoring that single checkpoint's kept
+  buffer on resume so its outstanding draws are reissued under the updated rollout/gateway runtime while preserving
+  model weights, optimizer state, and task draws. Later kept files restore normally; independent policy stepping
+  raises `RuntimeError` rather than dropping partial share state.
+
 ## 0.7.1 (2026-12-13)
 
 ### Bug fixes

@@ -210,3 +210,34 @@ def test_deferred_statistics_read_back_and_are_checked_again():
         )
     with pytest.raises(ValueError, match="not a statistics call"):
         DeferredStats.from_json([["export", {}]])
+
+
+def test_regenerate_kept_file_env_skips_only_matching_kept_file(tmp_path, monkeypatch):
+    """Setting PLATOON_RESUME_REGENERATE_KEPT_FILE skips decoding only the exact matching kept file on resume,
+    refuses independent policy stepping (where a share ledger exists), and leaves other kept files untouched."""
+    from types import SimpleNamespace
+
+    from platoon.train.checkpoints.resume import REGENERATE_KEPT_FILE_ENV, _read_kept_groups
+
+    group = encode_group((1, 0), entry="quick", label="quick", record=_record(), output=_group_output())
+    assert group is not None
+    record = write_kept(tmp_path, kept_name(1, "recovery-000004"), [group])
+    source = SimpleNamespace(run_dir=str(tmp_path), ledger=None)
+
+    # Without env var: restores kept group normally.
+    monkeypatch.delenv(REGENERATE_KEPT_FILE_ENV, raising=False)
+    restored = _read_kept_groups(source, record)
+    assert list(restored.keys()) == [(1, 0)]
+
+    # Non-matching file: restores kept group normally.
+    monkeypatch.setenv(REGENERATE_KEPT_FILE_ENV, "tasks/kept-s1-recovery-000008.json.gz")
+    assert list(_read_kept_groups(source, record).keys()) == [(1, 0)]
+
+    # Exact matching file: returns empty so read_resume_plan reissues the draw under the new runtime.
+    monkeypatch.setenv(REGENERATE_KEPT_FILE_ENV, record["file"])
+    assert _read_kept_groups(source, record) == {}
+
+    # Independent stepping (source.ledger is not None): refused explicitly.
+    independent_source = SimpleNamespace(run_dir=str(tmp_path), ledger=object())
+    with pytest.raises(RuntimeError, match="independently trained policy shares"):
+        _read_kept_groups(independent_source, record)
