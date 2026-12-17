@@ -53,7 +53,7 @@ def _model_binding(workflow: "GroupRolloutWorkflow", checkpoint_version: int) ->
         follow_poll_seconds=GroupSettings(workflow.config).worker_binding_poll_seconds,
         checkpoint_version=checkpoint_version,
     )
-    if workflow.stats_scope == "eval":
+    if getattr(workflow, "stats_scope", None) == "eval":
         binding.renderer_kwargs.pop("reuse_sampled_prefix", None)
     return binding
 
@@ -72,7 +72,7 @@ def _policy_bindings(workflow: "GroupRolloutWorkflow") -> dict[str, ModelBinding
         )
         for policy, info in workflow.sampled_policies.items()
     }
-    if workflow.stats_scope == "eval":
+    if getattr(workflow, "stats_scope", None) == "eval":
         for binding in bindings.values():
             binding.renderer_kwargs.pop("reuse_sampled_prefix", None)
     return bindings
