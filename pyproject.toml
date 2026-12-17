@@ -2,7 +2,7 @@
 name = "platoon"
 # The release version, set here and nowhere else: platoon.__version__, `platoon --version` and lock.json read it from
 # this file in a checkout and from the installed metadata otherwise (CONTRIBUTING.md, "Release a version").
-version = "0.7.1"
+version = "0.7.2"
 description = "Build and train systems of agents."
 authors = [
     {name = "Apurva Gandhi", email = "apurvag@cs.cmu.edu"}
@@ -69,7 +69,7 @@ dependencies = [
 # and the pod overlays and enroot fuse-overlay layout of 0.7. The lower bound is 0.7.0, the release they are tested
 # against, so that an environment holding an older hpc-sandbox upgrades instead of keeping it.
 hpc = [
-    "hpc-sandbox>=0.7.0,<0.8",
+    "hpc-sandbox>=0.7.2,<0.8",
 ]
 # Teams of agents that platoon-harness runs, rolled out and trained as one episode by the platoon-harness harness and
 # program (platoon/harness/builtin/platoon_harness), which import it only when they run. Its base install is its SDK,
