@@ -231,9 +231,9 @@ class Dispatcher:
     - ``start`` numbers this start's draws, and the order starts at ``next_position``.
     - ``groups_per_step``: the cap of a run under a group admission rule.  With it, the dispatcher counts its steps as
       the module docstring says (None: every group counts toward the batch).
-    - ``scale_horizon``: under a group admission rule at ``max_staleness >= 1``, discount running groups in the
-      horizon by the empirical admission rate (floored at ``batch_size / groups_per_step``), while settled-admitted,
-      taken, and held failed/no-datum groups still count as 1.
+    - ``overdispatch_for_rejections``: under a group admission rule at ``max_staleness >= 1``, discount running groups
+      in the horizon by the empirical admission rate (floored at ``batch_size / groups_per_step``), while
+      settled-admitted, taken, and held failed/no-datum groups still count as 1.
     - ``permit_release`` is ``train.permit_release``.
     - ``horizons``: each trained policy's horizon, when the run's policies step independently (None: the one horizon
       of a run that steps in lockstep)."""
@@ -260,7 +260,7 @@ class Dispatcher:
         fingerprint: Mapping[str, Any] | None = None,
         step: int = 0,
         groups_per_step: int | None = None,
-        scale_horizon: bool = True,
+        overdispatch_for_rejections: bool = True,
         permit_release: str = "group",
         horizons: Horizons | None = None,
     ) -> None:
@@ -325,7 +325,7 @@ class Dispatcher:
         # slot counts in the pipeline instead), and recent decided-with-datums outcomes for admission-rate horizon
         # scaling.
         self.groups_per_step = groups_per_step
-        self._scale_horizon = scale_horizon
+        self._overdispatch_for_rejections = overdispatch_for_rejections
         self._admission_outcomes: deque[int] = deque(maxlen=max(2 * batch_size, 64))
         self.counted = 0
         self._markers_now = 0
@@ -408,7 +408,7 @@ class Dispatcher:
 
         self._settled[draw.key] = item
         self._running = max(0, self._running - 1)
-        if self.groups_per_step is not None and self._scale_horizon:
+        if self.groups_per_step is not None and self._overdispatch_for_rejections:
             self._admission_outcomes.append(1)
         if self.horizons is not None:  # it no longer runs; the share ledger counts its shares on their horizons
             self.pipeline -= 1
@@ -428,7 +428,7 @@ class Dispatcher:
         if not hold:
             self.pipeline = max(0, self.pipeline - 1)
             self._markers_now += 1
-            if self.groups_per_step is not None and self._scale_horizon:
+            if self.groups_per_step is not None and self._overdispatch_for_rejections:
                 self._admission_outcomes.append(0)
         if self.results is not None:
             self.results.put_nowait(item)
@@ -436,11 +436,12 @@ class Dispatcher:
 
     def admission_rate(self) -> float:
         """Empirical admission rate used to discount running groups in the horizon (1.0 without a rule, when
-        ``scale_horizon`` is False, or until ``max(batch_size, 8)`` decided-with-datums groups have settled).  Computed
-        over a sliding window of the last ``max(2 * batch_size, 64)`` settled / rejected-with-datums decisions (failed
-        or no-datum ``hold`` rejections are excluded), floored at ``batch_size / groups_per_step``."""
+        ``overdispatch_for_rejections`` is False, or until ``max(batch_size, 8)`` decided-with-datums groups have
+        settled).  Computed over a sliding window of the last ``max(2 * batch_size, 64)`` settled /
+        rejected-with-datums decisions (failed or no-datum ``hold`` rejections are excluded), floored at
+        ``batch_size / groups_per_step``."""
 
-        if not self._scale_horizon or self.groups_per_step is None:
+        if not self._overdispatch_for_rejections or self.groups_per_step is None:
             return 1.0
         n = len(self._admission_outcomes)
         min_samples = max(self.batch_size, 8)
@@ -535,7 +536,7 @@ class Dispatcher:
             held = {policy: self._held_back[f"horizon:{policy}"] for policy in self.horizons.policies}
             shares["dispatch/blocked_share/horizon"] = min(1.0, sum(held.values()) / window)
             shares.update({f"dispatch/blocked_share/horizon:{p}": min(1.0, s / window) for p, s in held.items()})
-        if self.groups_per_step is not None and self._scale_horizon:
+        if self.groups_per_step is not None and self._overdispatch_for_rejections:
             shares["dispatch/horizon_admission_rate"] = self.admission_rate()
         self._held_back.clear()
         self._shares_since = now

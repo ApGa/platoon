@@ -381,9 +381,9 @@ def test_a_marker_keeps_a_group_s_statistics_not_its_datums():
 # --- admission-rate-aware horizon scaling -----------------------------------------------------------------------------
 
 
-def test_scale_horizon_discounts_running_groups_and_keeps_settled_at_full_weight():
-    """With scale_horizon=True, admission_rate() stays 1.0 until max(batch_size, 8) groups settle, then discounts
-    still-running groups by p while counting settled-admitted (queued) and taken groups at 1.0."""
+def test_overdispatch_for_rejections_discounts_running_groups_and_keeps_settled_at_full_weight():
+    """With overdispatch_for_rejections=True, admission_rate() stays 1.0 until max(batch_size, 8) groups settle, then
+    discounts still-running groups by p while counting settled-admitted (queued) and taken groups at 1.0."""
 
     async def run():
         harness = _Harness(_rows(), cap=12, max_staleness=2, batch_size=4, steps=20)
@@ -415,9 +415,9 @@ def test_scale_horizon_discounts_running_groups_and_keeps_settled_at_full_weight
     asyncio.run(run())
 
 
-def test_scale_horizon_floor_outage_hold_and_bounds():
+def test_overdispatch_for_rejections_floor_outage_hold_and_bounds():
     """Admission rate is floored at batch_size / groups_per_step, ignores hold=True outage rejections, stays
-    unscaled by default (scale_horizon=False), and never expands k=0 or the last step."""
+    unscaled by default (overdispatch_for_rejections=False), and never expands k=0 or the last step."""
 
     async def run():
         # Floor at batch_size / cap = 4/8 = 0.5 under 100% rejections.
@@ -441,8 +441,8 @@ def test_scale_horizon_floor_outage_hold_and_bounds():
         assert h_hold.dispatcher.admission_rate() == 1.0 and len(h_hold.started) == 8
         await h_hold.close()
 
-        # Opt-out (scale_horizon=False) stays unscaled and omits the metric.
-        h_off = _Harness(_rows(), cap=12, max_staleness=2, batch_size=4, steps=20, scale_horizon=False)
+        # Opt-out (overdispatch_for_rejections=False) stays unscaled and omits the metric.
+        h_off = _Harness(_rows(), cap=12, max_staleness=2, batch_size=4, steps=20, overdispatch_for_rejections=False)
         h_off.run()
         await settle()
         for idx in range(8):
@@ -455,7 +455,7 @@ def test_scale_horizon_floor_outage_hold_and_bounds():
         assert "dispatch/horizon_admission_rate" not in h_off.dispatcher.blocked_shares()
         await h_off.close()
 
-        # k=0 and last step (steps=1) stay unscaled even with scale_horizon=True.
+        # k=0 and last step (steps=1) stay unscaled even with overdispatch_for_rejections=True.
         for kwargs in ({"max_staleness": 0, "steps": 10}, {"max_staleness": 2, "steps": 1}):
             h = _Harness(_rows(), cap=12, batch_size=4, **kwargs)
             h.run()

@@ -470,6 +470,7 @@ train:
 | `train.group_admission` | `all` | `all` admits every group; `informative` rejects the groups that train nothing; a name an entry's `package` registers with `@group_admission`, or `module:Class` ([Write a group admission rule](../extending/group-admission.md)) |
 | `train.group_admission_options` | `{}` | the rule's options; `informative` takes `band: [lo, hi]`, two numbers `0 <= lo < hi <= 1` |
 | `train.refill.max_groups_per_step` | 3.0 | a finite number of at least 1: a step counts at most `ceil(value × batch_size)` groups. There is no null: a pool the policy has solved would never close a step; set a large number instead |
+| `train.refill.overdispatch_for_rejections` | `true` | at `max_staleness >= 1`, over-dispatch in-flight groups to compensate for expected rejections by discounting still-running groups by the empirical admission rate `p` (after `max(batch_size, 8)` settled groups, floored at `1 / max_groups_per_step`, resetting to warmup after a checkpoint resume) while settled-admitted, taken, and held failed/no-datum groups keep weight 1.0; set `false` for strict worst-case group counting |
 | `environments[].group_admission`, `group_admission_options` | null: the run's | an entry's own rule, with its own options (none set: `{}`); options without a rule do not load |
 
 **What `informative` rejects**, by its reason: a group whose verdict is `uniform` (`uniform_pass` when every valid

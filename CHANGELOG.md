@@ -4,6 +4,18 @@ What each release of platoon changes. Platoon's version is below 1.0: a minor re
 API, the config format or the command line, and a patch release (0.2.1) only fixes bugs. To stay on one minor
 release, require a range such as `platoon[tinker,ors]>=0.7,<0.8`.
 
+## Unreleased
+
+### New features
+
+- **Over-dispatch in-flight groups by empirical admission rate under group admission rules (`train.refill.overdispatch_for_rejections`, default `true`).**
+  Under a group admission rule (`train.group_admission != "all"`) at `max_staleness >= 1`, still-running groups are now
+  discounted in the staleness horizon by the recent empirical admission rate `p` (warmed up over `max(batch_size, 8)`
+  decided-with-datums groups, floored at `1 / max_groups_per_step`, excluding `hold=True` outage failures, and
+  resetting to warmup after a checkpoint resume), while settled-admitted, taken, and held failed/no-datum groups keep
+  weight `1.0`. Emits `train/dispatch/horizon_admission_rate`; set `train.refill.overdispatch_for_rejections: false`
+  for strict worst-case group counting.
+
 ## 0.7.1 (2026-12-13)
 
 ### Bug fixes

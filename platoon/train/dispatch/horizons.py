@@ -48,8 +48,8 @@ class _Horizon:
         """Whether a group may not start: ``running`` groups run, ``capped`` of them of capped labels with draws
         waiting (each holds a slot for the draw that follows it, as far as they fit in ``k`` batches), ``own`` of them
         of the label of the draw that would take one of those slots.  With ``rate < 1`` (under a group admission rule
-        with ``train.refill.scale_horizon`` at ``k >= 1``), each running group counts as ``rate`` expected admitted
-        shares while already-settled ``queued`` and ``taken`` shares still count as 1."""
+        with ``train.refill.overdispatch_for_rejections`` at ``k >= 1``), each running group counts as ``rate``
+        expected admitted shares while already-settled ``queued`` and ``taken`` shares still count as 1."""
 
         if self.bound is None:
             return False

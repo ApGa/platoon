@@ -188,7 +188,7 @@ class AdmissionChoices:
     entries: Mapping[str, AdmissionChoice]
     own: frozenset[str] = frozenset()
     max_groups_per_step: float = DEFAULT_MAX_GROUPS_PER_STEP
-    scale_horizon: bool = True
+    overdispatch_for_rejections: bool = True
 
     @property
     def active(self) -> bool:
@@ -235,7 +235,7 @@ def choose_admissions(
     if (problem := max_groups_problem(cap)) is not None:
         problems.append(f"train.refill.max_groups_per_step: {problem}")
         cap = DEFAULT_MAX_GROUPS_PER_STEP
-    scale_horizon = bool(getattr(refill, "scale_horizon", True))
+    overdispatch_for_rejections = bool(getattr(refill, "overdispatch_for_rejections", True))
     entry_index = {environment.label: index for index, environment in enumerate(environments)}
 
     def choose(
@@ -311,7 +311,7 @@ def choose_admissions(
         entries=entries,
         own=frozenset(own),
         max_groups_per_step=float(cap),
-        scale_horizon=bool(scale_horizon),
+        overdispatch_for_rejections=bool(overdispatch_for_rejections),
     )
 
 
