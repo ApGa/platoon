@@ -1974,6 +1974,14 @@ every full save while they wait for a step, in a thread beside training. With `m
 groups of 8 and rollouts of 16,000 tokens, a save can keep some 12 million tokens, about 130 MB. Pruning deletes a
 recovery checkpoint's files with it (`checkpoint.keep_recovery`); without it, they stay, as the checkpoints do.
 
+If a one-checkpoint migration needs to regenerate the kept groups of a specific saved checkpoint under an updated
+rollout or gateway runtime (for example, when an in-memory gateway cache such as sampler top-K candidates is gone after
+a server restart), set `PLATOON_RESUME_REGENERATE_KEPT_FILE` to that checkpoint's exact relative kept-groups path (such
+as `tasks/kept-s1-recovery-000072.json.gz`). On resume from that checkpoint, Platoon skips decoding that kept file so
+its outstanding draws are reissued under the new runtime while preserving the checkpoint, optimizer state, and task
+order; later checkpoints keep normal exact-resume behavior. Independent policy stepping is not supported and raises an
+error if targeted.
+
 **Changed sampling inputs.** The checkpoint also saves a fingerprint of what the order follows from: `task_sampler`,
 `batch_size`, `label_by`, the environment entries in the order the config lists them, and each entry's weight, its
 seed (when a sampler reads it) and its training tasks; and the samplers platoon 0.3.0 did not have, with their options
