@@ -231,6 +231,9 @@ class Dispatcher:
     - ``start`` numbers this start's draws, and the order starts at ``next_position``.
     - ``groups_per_step``: the cap of a run under a group admission rule.  With it, the dispatcher counts its steps as
       the module docstring says (None: every group counts toward the batch).
+    - ``overdispatch_for_rejections``: under a group admission rule at ``max_staleness >= 1``, discount running groups
+      in the horizon by the empirical admission rate (floored at ``batch_size / groups_per_step``), while
+      settled-admitted, taken, and held failed/no-datum groups still count as 1.
     - ``permit_release`` is ``train.permit_release``.
     - ``horizons``: each trained policy's horizon, when the run's policies step independently (None: the one horizon
       of a run that steps in lockstep)."""
@@ -257,6 +260,7 @@ class Dispatcher:
         fingerprint: Mapping[str, Any] | None = None,
         step: int = 0,
         groups_per_step: int | None = None,
+        overdispatch_for_rejections: bool = True,
         permit_release: str = "group",
         horizons: Horizons | None = None,
     ) -> None:
@@ -289,8 +293,9 @@ class Dispatcher:
         # The training steps committed, which each decision's context carries.
         self.step = step
         # The groups dispatched and not yet dequeued by a step (running, or settled and waiting in the result queue),
-        # and those the current step has dequeued: together, the horizon's count.
+        # the subset currently running (not yet settled or rejected), and those the current step has dequeued.
         self.pipeline = 0
+        self._running = 0
         self.admitted = 0
         # The most the horizon's count reached, which the tests check.
         self.peak = 0
@@ -315,10 +320,13 @@ class Dispatcher:
         self._next_ticket = 0
         self._changed = asyncio.Event()
         self.results: SettledSink | None = None
-        # Under a group admission rule: the step's cap, what it counted toward it, and the markers of the groups
+        # Under a group admission rule: the step's cap, what it counted toward it, the markers of the groups
         # rejected while it was current that wait in the result queue and freed their slots (a marker that keeps its
-        # slot counts in the pipeline instead).
+        # slot counts in the pipeline instead), and recent decided-with-datums outcomes for admission-rate horizon
+        # scaling.
         self.groups_per_step = groups_per_step
+        self._overdispatch_for_rejections = overdispatch_for_rejections
+        self._admission_outcomes: deque[int] = deque(maxlen=max(2 * batch_size, 64))
         self.counted = 0
         self._markers_now = 0
         # Under permit_release: rollout each group's lease returns a rollout's permit as the rollout ends; with rolling
@@ -399,6 +407,9 @@ class Dispatcher:
         committed step consumes it."""
 
         self._settled[draw.key] = item
+        self._running = max(0, self._running - 1)
+        if self.groups_per_step is not None and self._overdispatch_for_rejections:
+            self._admission_outcomes.append(1)
         if self.horizons is not None:  # it no longer runs; the share ledger counts its shares on their horizons
             self.pipeline -= 1
         if self.results is not None:
@@ -413,12 +424,32 @@ class Dispatcher:
         until a step dequeues the marker (:meth:`took`), as a group does in all mode."""
 
         self._outstanding.pop(draw.key, None)
+        self._running = max(0, self._running - 1)
         if not hold:
             self.pipeline = max(0, self.pipeline - 1)
             self._markers_now += 1
+            if self.groups_per_step is not None and self._overdispatch_for_rejections:
+                self._admission_outcomes.append(0)
         if self.results is not None:
             self.results.put_nowait(item)
         self._changed.set()
+
+    def admission_rate(self) -> float:
+        """Empirical admission rate used to discount running groups in the horizon (1.0 without a rule, when
+        ``overdispatch_for_rejections`` is False, or until ``max(batch_size, 8)`` decided-with-datums groups have
+        settled).  Computed over a sliding window of the last ``max(2 * batch_size, 64)`` settled /
+        rejected-with-datums decisions (failed or no-datum ``hold`` rejections are excluded), floored at
+        ``batch_size / groups_per_step``."""
+
+        if not self._overdispatch_for_rejections or self.groups_per_step is None:
+            return 1.0
+        n = len(self._admission_outcomes)
+        min_samples = max(self.batch_size, 8)
+        if n < min_samples:
+            return 1.0
+        raw = sum(self._admission_outcomes) / n
+        floor = min(1.0, self.batch_size / self.groups_per_step)
+        return min(1.0, max(floor, raw))
 
     # --- the loop ---------------------------------------------------------------------------------------------------
 
@@ -483,7 +514,8 @@ class Dispatcher:
         if self.horizons is not None:  # independent stepping: the plan, else the first horizon without room
             if not self.horizons.plan_has_room(self.pipeline):
                 return "plan"
-            binding = self.horizons.binding(self.pipeline, self._capped_running())
+            rate = self.admission_rate() if self.horizons.steps_left > 1 else 1.0
+            binding = self.horizons.binding(self.pipeline, self._capped_running(), rate=rate)
             return "labels" if binding is None else f"horizon:{binding}"
         if self.pipeline + self.admitted >= self._steps_left * self.batch_size:
             return "plan"
@@ -504,6 +536,8 @@ class Dispatcher:
             held = {policy: self._held_back[f"horizon:{policy}"] for policy in self.horizons.policies}
             shares["dispatch/blocked_share/horizon"] = min(1.0, sum(held.values()) / window)
             shares.update({f"dispatch/blocked_share/horizon:{p}": min(1.0, s / window) for p, s in held.items()})
+        if self.groups_per_step is not None and self._overdispatch_for_rejections:
+            shares["dispatch/horizon_admission_rate"] = self.admission_rate()
         self._held_back.clear()
         self._shares_since = now
         return shares
@@ -533,7 +567,13 @@ class Dispatcher:
         held = self._held()
         if waiting and held and label in self._limits and label in self._waiting_labels():
             held -= min(self._active[label], held)
-        return in_use + held < (self.max_staleness + 1) * self.batch_size
+        limit = (self.max_staleness + 1) * self.batch_size
+        rate = self.admission_rate()
+        if rate < 1.0 and self.max_staleness > 0 and self._steps_left > 1:
+            running = min(self._running, self.pipeline)
+            queued = self.pipeline - running
+            return rate * (running + 1) + queued + self.admitted + held <= limit + 1e-9
+        return in_use + held < limit
 
     def _horizons_have_room(self, label: str | None, *, waiting: bool) -> bool:
         """Under independent stepping, whether another group may be dispatched: the leader's remaining steps take
@@ -545,7 +585,8 @@ class Dispatcher:
         if not self.horizons.plan_has_room(self.pipeline):
             return False
         own = self._active[label] if waiting and label in self._limits and label in self._waiting_labels() else 0
-        return self.horizons.binding(self.pipeline, self._capped_running(), own) is None
+        rate = self.admission_rate() if self.horizons.steps_left > 1 else 1.0
+        return self.horizons.binding(self.pipeline, self._capped_running(), own, rate=rate) is None
 
     def _capped_running(self) -> int:
         """The running groups of the capped labels that have draws waiting, each holding a slot for its label's next
@@ -681,6 +722,7 @@ class Dispatcher:
         if draw.label in self._limits:
             self._active[draw.label] += 1
         self.pipeline += 1
+        self._running += 1
         self.peak = max(self.peak, self.pipeline + self.admitted)
         lease = self._reserve(draw.group_size)
         try:
@@ -731,6 +773,7 @@ class Dispatcher:
         size = (self.samplers.group_size(entry) if token is not None else self._ask_size()) or 1
         self._starting = token
         self.pipeline += 1
+        self._running += 1
         self.peak = max(self.peak, self.pipeline + self.admitted)
         lease = self._reserve(size)
         try:
@@ -738,11 +781,13 @@ class Dispatcher:
         except BaseException:
             lease.withdraw()
             self.pipeline -= 1
+            self._running = max(0, self._running - 1)
             self._put_back(token)
             raise
         if self._stopping(stop):
             lease.withdraw()
             self.pipeline -= 1
+            self._running = max(0, self._running - 1)
             self._put_back(token)
             return True
         decided = self.samplers.decide(
@@ -756,6 +801,7 @@ class Dispatcher:
         if decided is None:
             lease.withdraw()
             self.pipeline -= 1
+            self._running = max(0, self._running - 1)
             self._put_back(token)
             return False
         self._starting = None
@@ -801,6 +847,7 @@ class Dispatcher:
         if draw.label in self._limits:
             self._active[draw.label] -= 1
         self.pipeline -= 1
+        self._running = max(0, self._running - 1)
 
     async def _group(self, draw: BoundDraw, run_group: GroupRunner, lease: DrawLease) -> None:
         """Run the group of ``draw`` on its lease, whose release (calling it) frees the group's label slot too, and

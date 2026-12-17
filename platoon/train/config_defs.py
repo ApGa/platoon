@@ -387,10 +387,20 @@ class RefillConfig:
     # trains, which the horizon and train.max_concurrent_rollouts bound. No effect when every rule is all (it is still
     # checked when the config loads).
     max_groups_per_step: float = DEFAULT_MAX_GROUPS_PER_STEP
+    # When true (the default) under a group admission rule at max_staleness >= 1, over-dispatch in-flight groups to
+    # compensate for expected rejections by discounting still-running groups by the empirical admission rate p (after
+    # max(batch_size, 8) settled groups, floored at 1 / max_groups_per_step; resets to warmup after a checkpoint
+    # resume), while keeping settled-admitted, taken, and held failed/no-datum groups at weight 1.0. Set false for
+    # strict worst-case group counting.
+    overdispatch_for_rejections: bool = True
 
     def __post_init__(self) -> None:
         if (problem := max_groups_problem(self.max_groups_per_step)) is not None:
             raise ValueError(f"train.refill.max_groups_per_step: {problem}")
+        if not isinstance(self.overdispatch_for_rejections, bool):
+            raise ValueError(
+                f"train.refill.overdispatch_for_rejections: must be a bool, got {self.overdispatch_for_rejections!r}"
+            )
 
 
 # The ``train:`` keys that only the rl trainer reads (RFC 0021): its batch, its duration, its loss, its stepping and its

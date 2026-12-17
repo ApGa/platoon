@@ -175,6 +175,9 @@
       "abs_avg": [0.21875, 0.27314814814814814],
       "abs_avg__count": [4, 3]
      },
+     "train/dispatch": {
+      "horizon_admission_rate": 1.0
+     },
      "train/dispatch/blocked_share": {
       "horizon": [1.0, 0.0],
       "labels": 0.0,

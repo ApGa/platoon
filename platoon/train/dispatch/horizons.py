@@ -44,16 +44,21 @@ class _Horizon:
     queued: int = 0
     taken: int = 0
 
-    def full(self, running: int, capped: int, own: int) -> bool:
+    def full(self, running: int, capped: int, own: int, *, rate: float = 1.0) -> bool:
         """Whether a group may not start: ``running`` groups run, ``capped`` of them of capped labels with draws
         waiting (each holds a slot for the draw that follows it, as far as they fit in ``k`` batches), ``own`` of them
-        of the label of the draw that would take one of those slots."""
+        of the label of the draw that would take one of those slots.  With ``rate < 1`` (under a group admission rule
+        with ``train.refill.overdispatch_for_rejections`` at ``k >= 1``), each running group counts as ``rate``
+        expected admitted shares while already-settled ``queued`` and ``taken`` shares still count as 1."""
 
         if self.bound is None:
             return False
         held = min(capped, max(0, self.bound * self.batch - capped))
         held -= min(own, held)
-        return running + self.queued + self.taken + held >= (self.bound + 1) * self.batch
+        limit = (self.bound + 1) * self.batch
+        if rate < 1.0 and self.bound > 0:
+            return rate * (running + 1) + self.queued + self.taken + held > limit + 1e-9
+        return running + self.queued + self.taken + held >= limit
 
 
 class Horizons:
@@ -139,11 +144,14 @@ class Horizons:
         leader = self._horizons[self.leader]
         return running + leader.queued + leader.taken < self.steps_left * leader.batch
 
-    def binding(self, running: int, capped: int = 0, own: int = 0) -> PolicyId | None:
+    def binding(self, running: int, capped: int = 0, own: int = 0, *, rate: float = 1.0) -> PolicyId | None:
         """The first policy whose horizon has no room for another group (:meth:`_Horizon.full`), in the run's order;
         None when every one has room."""
 
-        return next((policy for policy, horizon in self._horizons.items() if horizon.full(running, capped, own)), None)
+        return next(
+            (policy for policy, horizon in self._horizons.items() if horizon.full(running, capped, own, rate=rate)),
+            None,
+        )
 
     def sizes(self) -> dict[PolicyId, int | None]:
         """Each policy's horizon in shares, ``(k_p + 1) × batch_p`` (None: unbounded), which loading logs."""
