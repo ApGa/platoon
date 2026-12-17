@@ -28,8 +28,9 @@ messages (their text parts as lists, where replay sends one string), so each pro
 A retry can then record a call twice, which an evaluation does not train on.
 
 ``--condenser llm_summarizing`` adds a summarizing condenser, :class:`SummarizingCondenser`: the SDK's
-``LLMSummarizingCondenser`` with its defaults (it condenses past 240 events, keeping the first 2, the system prompt
-and the task, or when the gateway answers that a prompt overflows the context window), changed so that a
+``LLMSummarizingCondenser`` with its defaults (it condenses past 240 events, ``--condenser-max-size``, keeping the
+first 2, the system prompt and the task, or when the gateway answers that a prompt overflows the context window),
+changed so that a
 condensation keeps the task and its summary call is shown the forgotten events whole (the class says how).  Its
 summary calls go through the same gateway with the agent's key, marked ``aux`` with platoon's call-kind header
 (:data:`CALL_KIND_HEADER`, which only the condenser's copy of the agent's LLM sends): the gateway records each as one
@@ -105,6 +106,9 @@ if TYPE_CHECKING:
 
 EXIT_FINISHED, EXIT_ERROR, EXIT_ITERATION_LIMIT, EXIT_STUCK = 0, 1, 3, 4
 CONDENSERS = ("none", "llm_summarizing")
+# The SDK condenser's event-count trigger: its own default, and the least it takes with the first 2 events kept
+# (``max_size // 2 - keep_first - 1`` events of the tail must remain).
+DEFAULT_CONDENSER_MAX_SIZE, MIN_CONDENSER_MAX_SIZE = 240, 8
 # --reasoning-effort that sends none: the renderer's own setting holds.
 DEFAULT_EFFORT = "default"
 # platoon's call-kind header (``platoon.harness.agent.CALL_KIND_HEADER``: the runner imports nothing of platoon), with
@@ -504,15 +508,21 @@ class SummarizingCondenser(LLMSummarizingCondenser):
         )
 
 
-def build_condenser(llm: LLM, kind: str, max_tokens: int = 0) -> SummarizingCondenser | None:
-    """The condenser ``--condenser`` and ``--condenser-max-tokens`` name: None, or :class:`SummarizingCondenser`
-    with the SDK's defaults and, for ``max_tokens`` above 0, that token trigger.  Its summary calls go through a copy
-    of ``llm`` (for the SDK's usage accounting) that marks them ``aux`` (:data:`CALL_KIND_HEADER`); ``llm`` itself, the
-    agent's, sends no call kind, so the agent's own calls stay ``policy`` calls."""
+def build_condenser(
+    llm: LLM, kind: str, max_tokens: int = 0, max_size: int = DEFAULT_CONDENSER_MAX_SIZE
+) -> SummarizingCondenser | None:
+    """The condenser ``--condenser``, ``--condenser-max-tokens`` and ``--condenser-max-size`` name: None, or
+    :class:`SummarizingCondenser` with the SDK's defaults and, for ``max_tokens`` above 0, that token trigger, and for
+    a ``max_size`` other than the SDK's 240, that event-count trigger (a value no rollout reaches leaves only the token
+    trigger).  Its summary calls go through a copy of ``llm`` (for the SDK's usage accounting) that marks them ``aux``
+    (:data:`CALL_KIND_HEADER`); ``llm`` itself, the agent's, sends no call kind, so the agent's own calls stay
+    ``policy`` calls."""
 
     if kind == "none" and not max_tokens:
         return None
-    trigger = {"max_tokens": max_tokens} if max_tokens else {}
+    trigger: dict[str, int] = {"max_tokens": max_tokens} if max_tokens else {}
+    if max_size != DEFAULT_CONDENSER_MAX_SIZE:  # the default leaves the SDK's own, so the condenser is the one it was
+        trigger["max_size"] = max_size
     summarizer = llm.model_copy(update={"usage_id": "condenser", "extra_headers": {CALL_KIND_HEADER: "aux"}})
     return SummarizingCondenser(llm=summarizer, **trigger)
 
@@ -524,6 +534,7 @@ def build_agent(
     num_retries: int = 0,
     condenser: str = "none",
     condenser_max_tokens: int = 0,
+    condenser_max_size: int = DEFAULT_CONDENSER_MAX_SIZE,
     reasoning_effort: str | None = None,
     allow_token_count_estimate: bool = False,
 ) -> Agent:
@@ -554,7 +565,7 @@ def build_agent(
         llm=llm,
         tools=tools,
         agent_context=context,
-        condenser=build_condenser(llm, condenser, condenser_max_tokens),
+        condenser=build_condenser(llm, condenser, condenser_max_tokens, condenser_max_size),
     )
 
 
@@ -621,6 +632,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "(runs the summarizing condenser); 0: no token trigger",
     )
     parser.add_argument(
+        "--condenser-max-size",
+        type=int,
+        default=DEFAULT_CONDENSER_MAX_SIZE,
+        help="condense when the conversation holds more than this many events (the SDK's event-count trigger, "
+        f"default {DEFAULT_CONDENSER_MAX_SIZE}); a value no rollout reaches leaves only the token trigger",
+    )
+    parser.add_argument(
         "--allow-token-count-estimate",
         type=_boolean,
         default=False,
@@ -640,6 +658,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--llm-timeout must be at least 1 and --num-retries at least 0")
     if args.condenser_max_tokens < 0:
         parser.error("--condenser-max-tokens must be at least 0")
+    if args.condenser_max_size < MIN_CONDENSER_MAX_SIZE:
+        parser.error(
+            f"--condenser-max-size must be at least {MIN_CONDENSER_MAX_SIZE}: the condenser keeps the first 2 events "
+            "and needs room after them"
+        )
     if not args.reasoning_effort.strip():
         parser.error(f"--reasoning-effort must be an effort the model's template takes, or {DEFAULT_EFFORT}")
     return args
@@ -656,6 +679,7 @@ def settings(args: argparse.Namespace) -> dict[str, object]:
         "num_retries": args.num_retries,
         "condenser": "llm_summarizing" if args.condenser_max_tokens else args.condenser,
         "condenser_max_tokens": args.condenser_max_tokens,
+        "condenser_max_size": args.condenser_max_size,
         "reasoning_effort": args.reasoning_effort,
         "allow_token_count_estimate": args.allow_token_count_estimate,
     }
@@ -675,6 +699,7 @@ def main(argv: list[str] | None = None) -> int:
             num_retries=args.num_retries,
             condenser=args.condenser,
             condenser_max_tokens=args.condenser_max_tokens,
+            condenser_max_size=args.condenser_max_size,
             reasoning_effort=None if args.reasoning_effort == DEFAULT_EFFORT else args.reasoning_effort,
             allow_token_count_estimate=args.allow_token_count_estimate,
         ),
