@@ -1833,6 +1833,7 @@ and `gpt_oss_medium_reasoning`. platoon adds `chat_template`:
 | `preserve_thinking` | unset | Passed to the template when set; a request may override it |
 | `reasoning_effort` | unset | Passed to the template when set; a request may override it through `chat_template_kwargs` (an episode program can so give each rollout its own effort: [Programs over a TOML spec](../tutorials/programs.md#programs-over-a-toml-spec)) |
 | `chat_template_kwargs` | `{}` | Any other template variables |
+| `reuse_sampled_prefix` | false | Keep the previous turn's sampled token IDs when its byte-level BPE history matches exactly. See [Reusing sampled tokens](#reusing-sampled-tokens). |
 | `tool_call_parser` | `auto` | The [tool-call parser](models-and-tool-calling.md#set-the-parser): `auto`, a parser's name, `package.module:attr` or `none` |
 | `reasoning_tags` | `auto` | The reasoning tags, when the model's are not its format's: a pair such as `["<think>", "</think>"]`, or `none` |
 
@@ -1848,6 +1849,25 @@ resolve to the same prompts:
 
 [RFC 0011](../rfcs/0011-checkpoint-export-and-chat-template.md) proposes exporting checkpoints together with the
 chat template they were trained with.
+
+### Reusing sampled tokens
+
+A model can generate the same bytes with different token boundaries. When a harness sends the full message
+history back, encoding it again can break the token prefix that lets the trainer merge consecutive turns.
+To let the gateway keep the previous sample's IDs, set `train.renderer_kwargs.reuse_sampled_prefix: true`
+with `chat_template` or one of its presets.
+
+Before sampling, the gateway checks the current agent's last complete policy turn against the rendered
+prompt through the end-of-turn token. Reuse requires identical bytes, identical added tokens in identical
+positions within those bytes, and space for the original completion budget. It requires a fast byte-level BPE
+tokenizer with an added EOS token. A changed history, truncation, or unsupported tokenizer keeps the normal
+rendering. The trainer still requires an exact token prefix. In a trajectory's `misc.model_generations`,
+`reused_prefix_tokens` records the length of the restored prefix only when the gateway changed the encoding.
+
+This can change later model outputs even though the prompt text stays the same. Training-time evaluation
+workflows strip `reuse_sampled_prefix` from their model bindings so evaluation stays stateless and matches
+ordinary from-scratch rendering. Leave the option off when training itself must match a stateless deployment
+that encodes each request from scratch.
 
 ## Checkpoints and resume
 
@@ -1974,6 +1994,14 @@ The kept groups cost disk and time at each full save: about ten bytes a token of
 every full save while they wait for a step, in a thread beside training. With `max_staleness: 3`, batches of 32
 groups of 8 and rollouts of 16,000 tokens, a save can keep some 12 million tokens, about 130 MB. Pruning deletes a
 recovery checkpoint's files with it (`checkpoint.keep_recovery`); without it, they stay, as the checkpoints do.
+
+If a one-checkpoint migration needs to regenerate the kept groups of a specific saved checkpoint under an updated
+rollout or gateway runtime (for example, when an in-memory gateway cache such as sampler top-K candidates is gone after
+a server restart), set `PLATOON_RESUME_REGENERATE_KEPT_FILE` to that checkpoint's exact relative kept-groups path (such
+as `tasks/kept-s1-recovery-000072.json.gz`). On resume from that checkpoint, Platoon skips decoding that kept file so
+its outstanding draws are reissued under the new runtime while preserving the checkpoint, optimizer state, and task
+order; later checkpoints keep normal exact-resume behavior. Independent policy stepping is not supported and raises an
+error if targeted.
 
 **Changed sampling inputs.** The checkpoint also saves a fingerprint of what the order follows from: `task_sampler`,
 `batch_size`, `label_by`, the environment entries in the order the config lists them, and each entry's weight, its

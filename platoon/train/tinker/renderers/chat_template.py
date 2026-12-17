@@ -118,6 +118,7 @@ class ChatTemplateRenderer(Renderer):
     ):
         super().__init__(tokenizer)
         self.image_processor = image_processor  # accepted for get_renderer() parity; text-only
+        self.reuse_sampled_prefix = False  # opt in through renderer_kwargs for byte-level BPE
         self.enable_thinking = enable_thinking
         self.preserve_thinking = preserve_thinking
         self.reasoning_effort = reasoning_effort

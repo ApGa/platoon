@@ -15,6 +15,18 @@ release, require a range such as `platoon[tinker,ors]>=0.7,<0.8`.
   resetting to warmup after a checkpoint resume), while settled-admitted, taken, and held failed/no-datum groups keep
   weight `1.0`. Emits `train/dispatch/horizon_admission_rate`; set `train.refill.overdispatch_for_rejections: false`
   for strict worst-case group counting.
+- **Optional sampled BPE prefix reuse across unchanged turns (`train.renderer_kwargs.reuse_sampled_prefix`).** When
+  enabled on `chat_template` or its presets with a fast byte-level BPE tokenizer, `ModelGateway` reuses the previous
+  turn's exact sampled token IDs whenever the rendered prompt through the end-of-turn token matches byte-for-byte
+  (including added-token positions and completion budget), preventing BPE retokenization boundary drift from breaking
+  multi-turn datum merging. Training-time evaluation bindings strip `reuse_sampled_prefix` so evaluation remains
+  stateless ([Reusing sampled tokens](docs/how-to/train-and-eval.md#reusing-sampled-tokens)).
+- **Allow regenerating a specific kept-groups buffer on checkpoint resume (`PLATOON_RESUME_REGENERATE_KEPT_FILE`).**
+  Setting `PLATOON_RESUME_REGENERATE_KEPT_FILE` to an exact relative kept-groups path (e.g.
+  `tasks/kept-s1-recovery-000072.json.gz`) tells `_read_kept_groups` to skip restoring that single checkpoint's kept
+  buffer on resume so its outstanding draws are reissued under the updated rollout/gateway runtime while preserving
+  model weights, optimizer state, and task draws. Later kept files restore normally; independent policy stepping
+  raises `RuntimeError` rather than dropping partial share state.
 
 ## 0.7.1 (2026-12-13)
 
