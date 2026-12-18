@@ -4,6 +4,17 @@ What each release of platoon changes. Platoon's version is below 1.0: a minor re
 API, the config format or the command line, and a patch release (0.2.1) only fixes bugs. To stay on one minor
 release, require a range such as `platoon[tinker,ors]>=0.7,<0.8`.
 
+## Unreleased
+
+### Bug fixes
+
+- **Automatically regenerate uncommitted kept groups on resume for `score_centering`.** Because `score_centering`
+  relies on ephemeral gateway-side sampler state (in-memory top-K candidate caches) that does not survive a gateway
+  restart, `_read_kept_groups` now automatically skips restoring disk-serialized kept groups when any trained policy
+  uses `loss_fn: score_centering`, reissuing those draws cleanly while preserving checkpoint weights, optimizer state,
+  auxiliary state, and saved task order. Independent policy stepping raises `RuntimeError` rather than dropping
+  partial share state.
+
 ## 0.7.2 (2026-12-17)
 
 ### New features

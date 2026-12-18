@@ -241,3 +241,62 @@ def test_regenerate_kept_file_env_skips_only_matching_kept_file(tmp_path, monkey
     independent_source = SimpleNamespace(run_dir=str(tmp_path), ledger=object())
     with pytest.raises(RuntimeError, match="independently trained policy shares"):
         _read_kept_groups(independent_source, record)
+
+
+def test_score_centering_automatically_regenerates_kept_groups_on_resume(tmp_path, monkeypatch):
+    """Objectives requiring ephemeral gateway sampler state (score_centering) automatically regenerate uncommitted kept
+    groups on resume so a gateway restart does not fail on missing top-K cache entries."""
+    from types import SimpleNamespace
+
+    from platoon.train.checkpoints.resume import REGENERATE_KEPT_FILE_ENV, _read_kept_groups
+
+    monkeypatch.delenv(REGENERATE_KEPT_FILE_ENV, raising=False)
+    group = encode_group((1, 0), entry="quick", label="quick", record=_record(), output=_group_output())
+    assert group is not None
+    record = write_kept(tmp_path, kept_name(1, "recovery-000001"), [group])
+
+    # Non-ephemeral loss restores kept groups as usual.
+    cispo_source = SimpleNamespace(
+        run_dir=str(tmp_path),
+        ledger=None,
+        config=SimpleNamespace(train=SimpleNamespace(loss_fn="cispo"), policies={}),
+    )
+    assert list(_read_kept_groups(cispo_source, record).keys()) == [(1, 0)]
+
+    # Main train.loss_fn == score_centering skips decoding kept groups so they are reissued.
+    sc_source = SimpleNamespace(
+        run_dir=str(tmp_path),
+        ledger=None,
+        config=SimpleNamespace(train=SimpleNamespace(loss_fn="score_centering"), policies={}),
+    )
+    assert _read_kept_groups(sc_source, record) == {}
+
+    # A trainable policy using score_centering triggers regeneration; a frozen policy does not.
+    policy_sc_source = SimpleNamespace(
+        run_dir=str(tmp_path),
+        ledger=None,
+        config=SimpleNamespace(
+            train=SimpleNamespace(loss_fn="cispo"),
+            policies={"aux": SimpleNamespace(trainable=True, loss_fn="score_centering")},
+        ),
+    )
+    assert _read_kept_groups(policy_sc_source, record) == {}
+
+    frozen_sc_source = SimpleNamespace(
+        run_dir=str(tmp_path),
+        ledger=None,
+        config=SimpleNamespace(
+            train=SimpleNamespace(loss_fn="cispo"),
+            policies={"ref": SimpleNamespace(trainable=False, loss_fn="score_centering")},
+        ),
+    )
+    assert list(_read_kept_groups(frozen_sc_source, record).keys()) == [(1, 0)]
+
+    # Independent policy stepping is refused explicitly instead of silently dropping share state.
+    independent_sc_source = SimpleNamespace(
+        run_dir=str(tmp_path),
+        ledger=object(),
+        config=SimpleNamespace(train=SimpleNamespace(loss_fn="score_centering"), policies={}),
+    )
+    with pytest.raises(RuntimeError, match="independently trained policy shares"):
+        _read_kept_groups(independent_sc_source, record)
