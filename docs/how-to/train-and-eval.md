@@ -1995,6 +1995,11 @@ every full save while they wait for a step, in a thread beside training. With `m
 groups of 8 and rollouts of 16,000 tokens, a save can keep some 12 million tokens, about 130 MB. Pruning deletes a
 recovery checkpoint's files with it (`checkpoint.keep_recovery`); without it, they stay, as the checkpoints do.
 
+When any trained policy uses `loss_fn: score_centering`, Platoon automatically skips restoring kept groups on resume
+(reissuing their saved draws under the new gateway) because `score_centering` depends on ephemeral gateway-side top-K
+sampler caches that do not survive a gateway restart; independent policy stepping raises an error rather than dropping
+partial share state.
+
 If a one-checkpoint migration needs to regenerate the kept groups of a specific saved checkpoint under an updated
 rollout or gateway runtime (for example, when an in-memory gateway cache such as sampler top-K candidates is gone after
 a server restart), set `PLATOON_RESUME_REGENERATE_KEPT_FILE` to that checkpoint's exact relative kept-groups path (such

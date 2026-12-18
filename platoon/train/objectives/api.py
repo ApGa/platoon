@@ -50,6 +50,17 @@ def objective_is_zero_for_zero_advantages(loss_fn: str, loss_fn_config: dict | N
     return False
 
 
+def objective_requires_ephemeral_sampler_state(loss_fn: str) -> bool:
+    """Whether ``loss_fn`` requires ephemeral gateway-side sampler state that cannot survive a gateway restart.
+
+    ``score_centering`` depends on the gateway's in-memory top-K candidate cache populated during sampling. Kept
+    groups serialized to disk omit those top-K payloads, so resuming them against a fresh gateway fails coverage
+    checks and they must be rolled out again instead.
+    """
+
+    return loss_fn == "score_centering"
+
+
 class Objective(Protocol):
     """What a policy's rows train under: one of the Tinker service's built-in losses (``loss_fn``, such as ``cispo``)
     with its keyword arguments, the loss inputs the datums carry for the trainer only, and the training metrics of

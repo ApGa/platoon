@@ -8,7 +8,10 @@ import pytest
 import tinker
 import torch
 
-from platoon.train.objectives.api import objective_is_zero_for_zero_advantages
+from platoon.train.objectives.api import (
+    objective_is_zero_for_zero_advantages,
+    objective_requires_ephemeral_sampler_state,
+)
 from platoon.train.objectives.policy_gradient import compute_training_metrics
 
 
@@ -52,6 +55,12 @@ def test_score_centering_is_zero_for_zero_advantages():
         is True
     )
     assert objective_is_zero_for_zero_advantages("score_centering", {"unexpected_key": 1.0}) is False
+
+
+def test_score_centering_requires_ephemeral_sampler_state():
+    assert objective_requires_ephemeral_sampler_state("score_centering") is True
+    for loss_fn in ("cispo", "ppo", "importance_sampling", "cross_entropy"):
+        assert objective_requires_ephemeral_sampler_state(loss_fn) is False
 
 
 def test_compute_training_metrics_score_centering_tis_clipping_and_server_metrics():
