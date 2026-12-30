@@ -140,20 +140,21 @@ async def save_after_step(
     watchdog: Watchdog | None = None,
     recovery_every: int | None = None,
 ) -> dict[PolicyId, tinker.SamplingClient]:
-    """Save after step ``i_batch`` as the cadence says (:func:`checkpoint_kind_for_step`), and return the new
-    sampling client of each policy the step updated (``updated``,
+    """Save after step ``i_batch`` as the cadence says (:func:`checkpoint_kind_for_step`; the log's ``steps_completed``
+    counts from ``start_batch``), and return the new sampling client of each policy the step updated (``updated``,
     with the counters its row of a checkpoint records): a full checkpoint's, named and at batch ``i_batch + 1``, of
     every trained policy (:meth:`RunCheckpoints.save`, whose policies the step did not update record their counters
     now), then :func:`sampler_from`; or a weights-only save's, of each updated policy.  Each recovery checkpoint goes to
     its policy's pruner once its ``checkpoints.jsonl`` records it."""
 
     next_batch = i_batch + 1
+    steps_completed = next_batch - start_batch
     policies = checkpoints.policies
     checkpoint_kind = checkpoint_kind_for_step(next_batch, save_every, recovery_every, start_step=start_batch)
     if checkpoint_kind is None:
         logger.info(
             f"Saving weights only after completing batch {i_batch} "
-            f"(steps_completed={next_batch}, save_every={save_every}, "
+            f"(steps_completed={steps_completed}, save_every={save_every}, "
             f"recovery_every={recovery_every})"
         )
         return await policies.each(
@@ -166,7 +167,7 @@ async def save_after_step(
     )
     logger.info(
         f"Saving {checkpoint_kind} checkpoint {checkpoint_name} after completing batch {i_batch} "
-        f"(steps_completed={next_batch}, save_every={save_every}, "
+        f"(steps_completed={steps_completed}, save_every={save_every}, "
         f"recovery_every={recovery_every})"
     )
     saved = await _save_full(trainer, checkpoints, checkpoint_name, next_batch, updated=updated, watchdog=watchdog)
