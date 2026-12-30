@@ -65,14 +65,17 @@ def _feeding(trainer: SavingTrainer, watchdog: Watchdog | None) -> Waiter:
     return wait
 
 
-def checkpoint_kind_for_step(steps_completed: int, save_every: int | None, recovery_every: int | None) -> str | None:
-    """The full checkpoint that the cadence saves after a start's ``steps_completed``-th step (counted from 1), in
-    precedence order:
+def checkpoint_kind_for_step(
+    steps_completed: int, save_every: int | None, recovery_every: int | None, *, start_step: int
+) -> str | None:
+    """The checkpoint after ``steps_completed`` steps of the run (or of an independently stepping policy). Permanent
+    milestones follow the same clock as their names. Recovery counts from the launch save at ``start_step``.
+    In precedence order:
 
     1. ``steps_completed % save_every == 0`` - ``"permanent"``, a full checkpoint
        named ``<batch>``, kept forever. ``save_every`` is ``None`` for
        ``checkpoint.every: 0``, which saves no permanent checkpoints.
-    2. ``recovery_every`` set and ``steps_completed % recovery_every == 0``
+    2. ``recovery_every`` set and ``(steps_completed - start_step) % recovery_every == 0``
        - ``"recovery"``, an AReaL-style recovery full checkpoint named
        ``recovery-<batch>``. Same weights+optimizer payload, but
        ``checkpoint.keep_recovery`` deletes all but the newest few once the
@@ -85,7 +88,7 @@ def checkpoint_kind_for_step(steps_completed: int, save_every: int | None, recov
 
     if save_every is not None and steps_completed % save_every == 0:
         return "permanent"
-    if recovery_every is not None and steps_completed % recovery_every == 0:
+    if recovery_every is not None and (steps_completed - start_step) % recovery_every == 0:
         return "recovery"
     return None
 
@@ -137,22 +140,20 @@ async def save_after_step(
     watchdog: Watchdog | None = None,
     recovery_every: int | None = None,
 ) -> dict[PolicyId, tinker.SamplingClient]:
-    """Save after step ``i_batch`` as the cadence says (:func:`checkpoint_kind_for_step`; ``steps_completed`` counts
-    steps since ``start_batch``), and return the new sampling client of each policy the step updated (``updated``,
+    """Save after step ``i_batch`` as the cadence says (:func:`checkpoint_kind_for_step`), and return the new
+    sampling client of each policy the step updated (``updated``,
     with the counters its row of a checkpoint records): a full checkpoint's, named and at batch ``i_batch + 1``, of
     every trained policy (:meth:`RunCheckpoints.save`, whose policies the step did not update record their counters
     now), then :func:`sampler_from`; or a weights-only save's, of each updated policy.  Each recovery checkpoint goes to
     its policy's pruner once its ``checkpoints.jsonl`` records it."""
 
-    # Count steps completed since start_batch (1-indexed for human intuition)
-    steps_completed = i_batch - start_batch + 1
     next_batch = i_batch + 1
     policies = checkpoints.policies
-    checkpoint_kind = checkpoint_kind_for_step(steps_completed, save_every, recovery_every)
+    checkpoint_kind = checkpoint_kind_for_step(next_batch, save_every, recovery_every, start_step=start_batch)
     if checkpoint_kind is None:
         logger.info(
             f"Saving weights only after completing batch {i_batch} "
-            f"(steps_completed={steps_completed}, save_every={save_every}, "
+            f"(steps_completed={next_batch}, save_every={save_every}, "
             f"recovery_every={recovery_every})"
         )
         return await policies.each(
@@ -165,7 +166,7 @@ async def save_after_step(
     )
     logger.info(
         f"Saving {checkpoint_kind} checkpoint {checkpoint_name} after completing batch {i_batch} "
-        f"(steps_completed={steps_completed}, save_every={save_every}, "
+        f"(steps_completed={next_batch}, save_every={save_every}, "
         f"recovery_every={recovery_every})"
     )
     saved = await _save_full(trainer, checkpoints, checkpoint_name, next_batch, updated=updated, watchdog=watchdog)

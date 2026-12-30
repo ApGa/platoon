@@ -45,7 +45,7 @@ class OwnClocks(Mapping[PolicyId, "StepClock"]):
 
         self.config, self.policies, self.leader = config, policies, policies.leader
         self._steps_per_epoch = steps_per_epoch or 1
-        # The step each policy began this start at, which its cadence counts from: its own, else the run's.
+        # The step each policy counts recovery saves from: its own at launch, else the run's.
         self.began: dict[PolicyId, int] = {}
         for policy in policies.trainable():
             own = start.policies[policy.id].step
@@ -69,7 +69,7 @@ class OwnClocks(Mapping[PolicyId, "StepClock"]):
 
     def checkpoint_after(self, policy: PolicyId) -> tuple[str | None, str]:
         """The full checkpoint ``policy``'s own cadence saves after its clock's step (``permanent``, ``recovery``, or
-        None: a weights-only save), and its name, both counted in its own steps from the step it began this start at:
+        None: a weights-only save), and its name. Each policy counts its own steps, only recovery counting from launch:
         ``policies.<id>.checkpoint``'s ``every`` (0: never) and ``recovery_every``, each left out the run's
         (``checkpoint.every``, in steps, and ``recovery_every``); the leader's the run's.  The leader's name is the
         step's, ``<step + 1>`` or ``recovery-<step + 1>``; another policy's carries its id, ``<id>-<step + 1>`` or
@@ -83,7 +83,7 @@ class OwnClocks(Mapping[PolicyId, "StepClock"]):
             if own.recovery_every is not None:
                 recovery = own.recovery_every
         step = self._clocks[policy].step
-        kind = checkpoint_kind_for_step(step - self.began[policy] + 1, every, recovery)
+        kind = checkpoint_kind_for_step(step + 1, every, recovery, start_step=self.began[policy])
         name = f"{step + 1:06d}" if policy == self.leader else f"{policy}-{step + 1:06d}"
         return kind, f"{RECOVERY_CHECKPOINT_PREFIX}{name}" if kind == "recovery" else name
 
