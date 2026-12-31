@@ -4,17 +4,19 @@ What each release of platoon changes. Platoon's version is below 1.0: a minor re
 API, the config format or the command line, and a patch release (0.2.1) only fixes bugs. To stay on one minor
 release, require a range such as `platoon[tinker,ors]>=0.7,<0.8`.
 
-## Unreleased
+## 0.7.3 (2026-12-31)
 
 ### Bug fixes
 
-- **Automatically regenerate uncommitted kept groups on resume for `score_centering`.** Because `score_centering`
-  relies on ephemeral gateway-side sampler state (in-memory top-K candidate caches) that does not survive a gateway
-  restart, `_read_kept_groups` now automatically skips restoring disk-serialized kept groups when any trained policy
-  uses `loss_fn: score_centering`, reissuing those draws cleanly while preserving checkpoint weights, optimizer state,
-  auxiliary state, and saved task order. Independent policy stepping raises `RuntimeError` rather than dropping
-  partial share state. Stateful credit estimators start fresh whenever a resume discards kept groups, so a
-  regenerated group does not enter their running statistics twice.
+- **Keep permanent checkpoints on schedule after a resume.** With `checkpoint.every: 25`, a run that resumes at
+  step 43 saves the next permanent checkpoint at 50. Epoch schedules also stay aligned, and independently stepping
+  policies use their own counters. Evaluation was already aligned. Recovery saves still count steps from launch.
+- **Regenerate pending groups for score centering.** When any trained policy uses `loss_fn: score_centering`,
+  a resume reruns settled groups that have yet to train. The gateway's in-memory top-K candidates disappear when
+  it restarts. Platoon preserves the saved task order, model, optimizer and auxiliary state. Independent policy
+  stepping rejects regeneration when it would discard partial shares.
+- **Avoid counting regenerated groups twice.** When a resume discards saved groups, including when their file is
+  unreadable, stateful credit estimators start fresh. Their saved statistics already included those groups.
 
 ## 0.7.2 (2026-12-17)
 
