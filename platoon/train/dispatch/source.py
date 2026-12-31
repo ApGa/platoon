@@ -203,16 +203,24 @@ class RolloutSource:
 
         assert self.dispatcher is not None  # open() built it: the source registers once it is open
         if start.record is not None:
-            self.restore(self.dispatcher, start.record, start.policy_version)
-            load_credit_states(self.workflow, start.loop_state.get(CREDIT_KEY))
+            discarded = self.restore(self.dispatcher, start.record, start.policy_version)
+            credit = start.loop_state.get(CREDIT_KEY)
+            if discarded and credit:
+                logger.warning(
+                    "Starting credit estimators afresh because the saved state already includes the groups "
+                    "being regenerated on resume"
+                )
+            else:
+                load_credit_states(self.workflow, credit)
         if self.ledger is not None:  # each policy's shares consumed after the row it resumes from go back
             self.ledger.revert(start)
 
-    def restore(self, dispatcher: "Dispatcher", record: Any, policy_version: int) -> None:
+    def restore(self, dispatcher: "Dispatcher", record: Any, policy_version: int) -> bool:
         """Take up what checkpoint ``record`` saved of the draws: the groups it kept, the draws to draw again and the
-        order's position (:func:`~platoon.train.checkpoints.resume._restore_dispatch`)."""
+        order's position (:func:`~platoon.train.checkpoints.resume._restore_dispatch`). Return whether the resume
+        discarded the saved groups."""
 
-        resume._restore_dispatch(self, dispatcher, record, policy_version)
+        return resume._restore_dispatch(self, dispatcher, record, policy_version)
 
     # --- running its groups ----------------------------------------------------------------------------------------
 

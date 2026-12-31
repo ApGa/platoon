@@ -178,7 +178,7 @@ def _resume_position(dispatcher: Dispatcher, extra: Mapping[str, Any]) -> bool:
     return True
 
 
-def _restore_dispatch(source: "RolloutSource", dispatcher: Dispatcher, resume_info: Any, policy_version: int) -> None:
+def _restore_dispatch(source: "RolloutSource", dispatcher: Dispatcher, resume_info: Any, policy_version: int) -> bool:
     """Take up the draws that the checkpoint this start resumes from (``resume_info``) left outstanding, from the
     dispatcher's state its row names (``dispatch``): the groups it kept go to the steps first, the draws that waited
     for their label back to their backlogs, and the rest are drawn again, each from the row it drew (the pool's
@@ -192,7 +192,8 @@ def _restore_dispatch(source: "RolloutSource", dispatcher: Dispatcher, resume_in
     from where its row says the order stood (:func:`_resume_position`).
 
     The steps, in order: :func:`resume_without_state`, or :func:`read_resume_plan` (:func:`resume_unreadable_state`
-    when it cannot), then :func:`account_and_warn` and :func:`apply_resume_plan`."""
+    when it cannot), then :func:`account_and_warn` and :func:`apply_resume_plan`. Return whether the resume
+    discarded the groups that the saved credit estimators already settled."""
 
     checkpoint = str(resume_info.name)
     recorder = source.recorder
@@ -200,15 +201,16 @@ def _restore_dispatch(source: "RolloutSource", dispatcher: Dispatcher, resume_in
     record = extra.get(DISPATCH_KEY)
     if not isinstance(record, Mapping):
         resume_without_state(dispatcher, recorder, extra, checkpoint)
-        return
+        return False
     pool = dispatcher.samplers.pool
     try:
         saved = read_resume_plan(source, record, checkpoint, pool)
     except (AttributeError, KeyError, TypeError, ValueError) as exc:
         resume_unreadable_state(dispatcher, recorder, extra, checkpoint, exc)
-        return
+        return False
     account_and_warn(source.run_dir, dispatcher, recorder, saved, checkpoint)
     apply_resume_plan(dispatcher, saved, checkpoint, policy_version)
+    return bool(saved.state.get("kept")) and not saved.kept
 
 
 def resume_without_state(

@@ -13,7 +13,8 @@ release, require a range such as `platoon[tinker,ors]>=0.7,<0.8`.
   restart, `_read_kept_groups` now automatically skips restoring disk-serialized kept groups when any trained policy
   uses `loss_fn: score_centering`, reissuing those draws cleanly while preserving checkpoint weights, optimizer state,
   auxiliary state, and saved task order. Independent policy stepping raises `RuntimeError` rather than dropping
-  partial share state.
+  partial share state. Stateful credit estimators start fresh whenever a resume discards kept groups, so a
+  regenerated group does not enter their running statistics twice.
 
 ## 0.7.2 (2026-12-17)
 

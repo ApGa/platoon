@@ -2001,6 +2001,10 @@ When any trained policy uses `loss_fn: score_centering`, Platoon automatically s
 sampler caches that do not survive a gateway restart; independent policy stepping raises an error rather than dropping
 partial share state.
 
+Whenever a resume discards kept groups (including a missing or unreadable kept file), stateful credit estimators
+start fresh. Their saved statistics already include those groups, and reissuing the draws would count them twice.
+The per-task statistics still record both physical executions of each draw.
+
 If a one-checkpoint migration needs to regenerate the kept groups of a specific saved checkpoint under an updated
 rollout or gateway runtime (for example, when an in-memory gateway cache such as sampler top-K candidates is gone after
 a server restart), set `PLATOON_RESUME_REGENERATE_KEPT_FILE` to that checkpoint's exact relative kept-groups path (such
