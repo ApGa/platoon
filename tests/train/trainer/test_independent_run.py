@@ -130,6 +130,24 @@ def test_a_resume_goes_on_from_the_newest_commit_each_policy_from_the_row_it_nam
         assert _once(final_lineage(lineages, path)) and sorted(final_lineage(lineages, path)) == sorted(tags)
 
 
+def test_permanent_milestones_follow_each_policy_s_own_step_across_starts(tmp_path):
+    lineages = Lineages()
+    for steps in (2, 3):
+        start(
+            tmp_path,
+            lineages,
+            steps=steps,
+            checkpoint={"every": 3, "recovery_every": 1},
+            policies={"worker": {"checkpoint": {"every": 5, "recovery_every": 2}}},
+        )
+
+    # The second start begins at main step 2 and worker step 8, and trains only 1 and 4 more steps.
+    run = run_dir(tmp_path)
+    assert [row["name"] for row in rows(run) if row["name"].isdigit()] == ["000003"]
+    worker = rows(run / "policies" / "worker")
+    assert [row["name"] for row in worker if row["name"].startswith("worker-")] == ["worker-000005", "worker-000010"]
+
+
 class MainSometimesAbsent(TaggedGroups):
     """The tagged groups, of which each whose tag 3 divides holds the worker's row only."""
 

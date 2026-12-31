@@ -1546,9 +1546,10 @@ checkpoint:
   recovery_every: 5   # recovery checkpoints still count steps
 ```
 
-A start that resumes evaluates at the steps a run that never stopped would, the multiples of the interval
-([Evaluation in a resumed run](#evaluation-in-a-resumed-run)), while it counts the interval of permanent checkpoints
-from the step it resumes at, as it counts `recovery_every` ([Checkpoints and resume](#checkpoints-and-resume)).
+A resume keeps [evaluations](#evaluation-in-a-resumed-run) and [permanent checkpoints](#checkpoints-and-resume)
+at multiples of their intervals. For example, with `checkpoint: {every: 25, recovery_every: 5}`, a run that resumes
+at step 43 saves a recovery checkpoint at launch and at step 48, then a permanent checkpoint at 50, not 68.
+Only `recovery_every` counts from launch. Policies that step independently count their own steps.
 `strategy: none`, which turned the event off whatever `every` said, is gone since platoon 0.3.0; set `every: 0`, which
 a config or an override that still says `none` is told to (exit 78).
 
@@ -1876,8 +1877,8 @@ directory, with its `state_path` (weights and optimizer, for resuming) and `samp
 
 | Name | When |
 |---|---|
-| `000010` | Every `checkpoint.every` training steps, or epochs with `checkpoint.strategy: epoch` (0, the default, saves none), counted from the step each start of the run begins at; kept |
-| `recovery-000012` | At every launch, and every `checkpoint.recovery_every` steps when that is set; disposable: `checkpoint.keep_recovery` deletes all but the newest few |
+| `000010` | Every `checkpoint.every` training steps, or epochs with `checkpoint.strategy: epoch` (0, the default, saves none), counted from the beginning of the run; kept |
+| `recovery-000012` | At every launch, and every `checkpoint.recovery_every` steps since launch unless a permanent save is due; disposable: `checkpoint.keep_recovery` deletes all but the newest few |
 | `000007_interrupted` | At the first SIGINT or SIGTERM, when a step completed since launch; weights and optimizer, kept |
 | `final` | When training reaches its last step, after the evaluation due at that step |
 

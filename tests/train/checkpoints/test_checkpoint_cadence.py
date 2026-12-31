@@ -165,18 +165,18 @@ def test_permanent_cadence_wins_when_both_trigger(tmp_path):
     assert client.weights_only_calls == 2
 
 
-def test_recovery_cadence_counts_from_start_batch_after_a_resume(tmp_path):
+def test_resume_keeps_permanent_milestones_but_counts_recovery_from_launch(tmp_path):
     client = _FakeTrainingClient()
     trainer = _trainer(tmp_path, client)
 
     async def run():
-        for i_batch in range(10, 14):
+        for i_batch in range(11, 15):
             await _save_checkpoint_and_get_sampling_client(
                 trainer,
                 training_client=client,
                 i_batch=i_batch,
                 save_every=3,
-                start_batch=10,
+                start_batch=11,
                 watchdog=None,
                 recovery_every=2,
             )
@@ -184,9 +184,9 @@ def test_recovery_cadence_counts_from_start_batch_after_a_resume(tmp_path):
     asyncio.run(run())
     saves = _saves(trainer, client)
 
-    # steps_completed 1..4 -> recovery at 2 and 4, permanent at 3.
-    assert [name for name, _kind, _state in saves] == ["recovery-000012", "000013", "recovery-000014"]
-    assert client.weights_only_calls == 1  # steps_completed == 1
+    # The first step crosses a milestone. At 15 the permanent save wins over the fourth step's recovery.
+    assert [name for name, _kind, _state in saves] == ["000012", "recovery-000013", "000015"]
+    assert client.weights_only_calls == 1  # step 14
 
 
 def test_resume_picks_the_newest_state_record_even_when_it_is_a_recovery(tmp_path):
