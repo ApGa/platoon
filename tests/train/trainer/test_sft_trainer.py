@@ -158,6 +158,16 @@ def test_a_resume_mid_epoch_trains_every_conversation_once_an_epoch(tmp_path, da
     assert [row["optimizer_steps"] for row in rows(tmp_path)] == [0, 6, 6, 8]
 
 
+def test_a_mid_epoch_resume_keeps_permanent_checkpoints_at_epoch_boundaries(tmp_path, data):
+    settings = sft_settings(tmp_path, data)
+    settings["checkpoint"] = {"strategy": "epoch"}
+    config = build_config(PlatoonTinkerRLTrainerConfig, settings)
+    train(config, stop_at=3)
+    train(config)
+
+    assert [row["name"] for row in rows(tmp_path) if row["name"].isdigit()] == ["000004", "000008"]
+
+
 def test_a_resume_with_another_batch_size_still_trains_each_conversation_once_an_epoch(tmp_path, data):
     stopped = train(build_config(PlatoonTinkerRLTrainerConfig, sft_settings(tmp_path, data)), stop_at=2)
     resumed = train(build_config(PlatoonTinkerRLTrainerConfig, sft_settings(tmp_path, data, batch_size=2)))

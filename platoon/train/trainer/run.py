@@ -538,7 +538,7 @@ class TrainerRun:
             return {policy: paths}
         step, checkpoint = self.clock.step, self.config.checkpoint
         save_every = event_interval(checkpoint, self.plan.steps_per_epoch or 1)
-        kind = checkpoint_kind_for_step(step - self.start.step + 1, save_every, checkpoint.recovery_every)
+        kind = checkpoint_kind_for_step(step + 1, save_every, checkpoint.recovery_every, start_step=self.start.step)
         if kind is None:
             return None
         name = f"{step + 1:06d}" if kind == "permanent" else f"{RECOVERY_CHECKPOINT_PREFIX}{step + 1:06d}"

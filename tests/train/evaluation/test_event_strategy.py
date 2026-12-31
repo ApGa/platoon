@@ -1,10 +1,10 @@
 """``strategy`` gives ``every`` its unit in ``eval`` and ``checkpoint``: ``step``, a training step, which is what a
 config that leaves it out counts, or ``epoch``, a pass over the training tasks.  A config that sets ``strategy`` and
 leaves ``every`` out triggers the event every 1 of its units; one that leaves both out never does.  A start that
-resumes evaluates at the steps a run that never stopped would, the multiples of the interval, and does not run again
-an evaluation that an earlier start completed; it counts the interval of permanent checkpoints from the step it
-resumes at, as it counts ``recovery_every`` (``test_checkpoint_cadence.py``).  ``strategy: none``, which platoon 0.3.0
-removed, is refused, with ``every: 0`` in its place.
+resumes evaluates and saves permanent checkpoints at the same multiples as a run that never stopped, and does not
+repeat an evaluation that an earlier start completed. Only ``recovery_every`` counts from the step it resumes at
+(``test_checkpoint_cadence.py``). ``strategy: none``, which platoon 0.3.0 removed, is refused, with ``every: 0`` in
+its place.
 
 Each run here has 8 training tasks in batches of 2, so an epoch is 4 steps, and a recovery checkpoint after every step,
 so that a crash resumes from the step before it (``test_eval_resume.py``).
@@ -239,8 +239,8 @@ def test_a_start_that_resumes_at_an_epochs_end_goes_on_with_the_next_epochs(tmp_
 
 def test_a_start_that_resumes_within_an_epoch_evaluates_at_each_epochs_end(tmp_path):
     """The crash comes during step 6, once the first epoch's evaluation completed: the restart resumes at step 5, from
-    the recovery checkpoint of step 5, and evaluates at steps 8 and 12, the ends of the second and third epochs.  It
-    saves its first permanent checkpoint an epoch after the step it resumed at, at step 9."""
+    the recovery checkpoint of step 5, and evaluates and saves permanent checkpoints at steps 8 and 12, the ends of
+    the second and third epochs."""
 
     config = _config(tmp_path, 12, "eval.every=1", "eval.strategy=epoch", "checkpoint.strategy=epoch")
     service, run_dir = FakeTinkerService(), run_directory(config)
@@ -252,7 +252,7 @@ def test_a_start_that_resumes_within_an_epoch_evaluates_at_each_epochs_end(tmp_p
     second, evaluated, crash = evaluated_start(config, service)
 
     assert crash is None and evaluated == [8, 12]
-    assert _permanent(second) == [4, 9]
+    assert _permanent(second) == [4, 8, 12]
     assert completed_evaluation_steps(run_dir) == {4, 8, 12}
 
 
