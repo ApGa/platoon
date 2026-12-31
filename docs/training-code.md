@@ -364,12 +364,16 @@ every full save of any policy is a commit of its own, which names the row of eve
 starts at ([`Commits`](../platoon/train/checkpoints/commits.py),
 [`newest_commit`](../platoon/train/checkpoints/commits.py)).
 
-After each step that updated, the cadence ([`checkpoint_kind_for_step`](../platoon/train/checkpoints/saving.py)) saves
-a permanent checkpoint every `checkpoint.every` steps, a recovery one every `checkpoint.recovery_every`, and otherwise
-the weights only, for the sampler; an sft step without a step hook saves only the cadence's checkpoints. A start
-resumes from the newest row that holds a state ([`StartPoint.read`](../platoon/train/checkpoints/resume.py)); its draws
-take up what the row saved ([`_restore_dispatch`](../platoon/train/checkpoints/resume.py)): the groups it kept train as
-they are, and the draws it left outstanding are drawn again. The sft trainer's cursor takes up its epoch and position
+After a step that updated, [`checkpoint_kind_for_step`](../platoon/train/checkpoints/saving.py) checks permanent
+milestones against the global step of the run or independently stepping policy. Recovery intervals count from the
+launch checkpoint. On other steps, the trainer saves only sampler weights. An SFT step without a step hook skips
+those sampler-only saves.
+
+A start resumes from the newest row that holds a state ([`StartPoint.read`](../platoon/train/checkpoints/resume.py)).
+[`_restore_dispatch`](../platoon/train/checkpoints/resume.py) reuses the groups the row kept and reissues outstanding
+draws. With `score_centering`, it also regenerates pending groups whose sampler candidates lived in gateway memory.
+When saved groups are discarded, stateful credit estimators start fresh to avoid counting the same groups twice.
+The sft trainer's cursor takes up its epoch and position
 where the row left them, and refuses a row that walked another order: other conversations, or another seed
 ([`DatasetCursor.resume`](../platoon/train/supervised/cursor.py)).
 

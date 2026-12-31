@@ -25,7 +25,10 @@ from fakes.config import make_config  # noqa: E402
 from fakes.trainer import checkpointing_trainer  # noqa: E402
 from tinker_cookbook import checkpoint_utils  # noqa: E402
 
-from platoon.train.checkpoints.saving import _save_checkpoint_and_get_sampling_client  # noqa: E402
+from platoon.train.checkpoints.saving import (  # noqa: E402
+    _save_checkpoint_and_get_sampling_client,
+    checkpoint_kind_for_step,
+)
 from platoon.train.config_defs import CheckpointConfig  # noqa: E402
 from platoon.train.trainer.rl import PlatoonTinkerRLTrainer  # noqa: E402
 from platoon.utils.jsonl import read_jsonl  # noqa: E402
@@ -103,6 +106,14 @@ def _run_steps(trainer, client, *, num_steps: int, save_every: int | None, recov
             )
 
     asyncio.run(run())
+
+
+def test_checkpoint_kind_keeps_the_three_argument_call_for_fresh_runs():
+    assert checkpoint_kind_for_step(5, 25, 5) == "recovery"
+    assert checkpoint_kind_for_step(25, 25, 5) == "permanent"
+    assert checkpoint_kind_for_step(45, 25, 5, start_step=43) is None
+    assert checkpoint_kind_for_step(48, 25, 5, start_step=43) == "recovery"
+    assert checkpoint_kind_for_step(50, 25, 5, start_step=43) == "permanent"
 
 
 def test_recovery_cadence_saves_a_full_checkpoint_every_step(tmp_path):
