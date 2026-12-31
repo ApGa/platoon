@@ -29,6 +29,7 @@ from platoon.train.checkpoints.kept_groups import decode_group, kept_shares, rea
 from platoon.train.checkpoints.saving import ORDER_POSITION_KEY
 from platoon.train.dispatch.dispatcher import Dispatcher
 from platoon.train.dispatch.settled import SettledGroup
+from platoon.train.objectives.api import objective_requires_ephemeral_sampler_state
 from platoon.train.policy.spec import MAIN, PolicyId
 from platoon.train.sampling import fingerprint_changes
 from platoon.train.task_records import TaskRecorder, record_sampling_changed
@@ -177,7 +178,7 @@ def _resume_position(dispatcher: Dispatcher, extra: Mapping[str, Any]) -> bool:
     return True
 
 
-def _restore_dispatch(source: "RolloutSource", dispatcher: Dispatcher, resume_info: Any, policy_version: int) -> None:
+def _restore_dispatch(source: "RolloutSource", dispatcher: Dispatcher, resume_info: Any, policy_version: int) -> bool:
     """Take up the draws that the checkpoint this start resumes from (``resume_info``) left outstanding, from the
     dispatcher's state its row names (``dispatch``): the groups it kept go to the steps first, the draws that waited
     for their label back to their backlogs, and the rest are drawn again, each from the row it drew (the pool's
@@ -191,7 +192,8 @@ def _restore_dispatch(source: "RolloutSource", dispatcher: Dispatcher, resume_in
     from where its row says the order stood (:func:`_resume_position`).
 
     The steps, in order: :func:`resume_without_state`, or :func:`read_resume_plan` (:func:`resume_unreadable_state`
-    when it cannot), then :func:`account_and_warn` and :func:`apply_resume_plan`."""
+    when it cannot), then :func:`account_and_warn` and :func:`apply_resume_plan`. Return whether the resume
+    discarded the groups that the saved credit estimators already settled."""
 
     checkpoint = str(resume_info.name)
     recorder = source.recorder
@@ -199,15 +201,16 @@ def _restore_dispatch(source: "RolloutSource", dispatcher: Dispatcher, resume_in
     record = extra.get(DISPATCH_KEY)
     if not isinstance(record, Mapping):
         resume_without_state(dispatcher, recorder, extra, checkpoint)
-        return
+        return False
     pool = dispatcher.samplers.pool
     try:
         saved = read_resume_plan(source, record, checkpoint, pool)
     except (AttributeError, KeyError, TypeError, ValueError) as exc:
         resume_unreadable_state(dispatcher, recorder, extra, checkpoint, exc)
-        return
+        return False
     account_and_warn(source.run_dir, dispatcher, recorder, saved, checkpoint)
     apply_resume_plan(dispatcher, saved, checkpoint, policy_version)
+    return bool(saved.state.get("kept")) and not saved.kept
 
 
 def resume_without_state(
@@ -394,6 +397,32 @@ def _saved_samplings(
     return drawn, tokens, fallbacks
 
 
+def _ephemeral_sampler_losses(source: "RolloutSource") -> tuple[str, ...]:
+    """Trained objectives on ``source`` that require ephemeral gateway sampler state (e.g. ``score_centering``)."""
+
+    config = getattr(source, "config", None)
+    if config is None:
+        return ()
+    train = getattr(config, "train", None)
+    train_loss = getattr(train, "loss_fn", None) if train is not None else getattr(config, "loss_fn", None)
+    found: list[str] = []
+    if isinstance(train_loss, str) and objective_requires_ephemeral_sampler_state(train_loss):
+        found.append(train_loss)
+    policies = getattr(config, "policies", None)
+    if isinstance(policies, Mapping):
+        for policy in policies.values():
+            if getattr(policy, "trainable", True) is False:
+                continue
+            policy_loss = getattr(policy, "loss_fn", None) or train_loss
+            if (
+                isinstance(policy_loss, str)
+                and objective_requires_ephemeral_sampler_state(policy_loss)
+                and policy_loss not in found
+            ):
+                found.append(policy_loss)
+    return tuple(found)
+
+
 def _read_kept_groups(source: "RolloutSource", record: Any) -> dict[tuple[int, int], "SettledGroup"]:
     """The groups the checkpoint a start resumes from kept, as the steps dequeue them, by draw, in the order they
     settled; none, with a warning, when their file cannot be read, so that their tasks are rolled out again.  When the
@@ -413,6 +442,20 @@ def _read_kept_groups(source: "RolloutSource", record: Any) -> dict[tuple[int, i
         )
         # read_resume_plan classifies these outstanding draws as reissue instead
         # of kept; their saved pool rows, positions and sampler state still apply.
+        return {}
+    if ephemeral_losses := _ephemeral_sampler_losses(source):
+        if source.ledger is not None:
+            raise RuntimeError(
+                f"Regenerating kept groups for {', '.join(ephemeral_losses)} is not supported for independently "
+                "trained policy shares"
+            )
+        logger.warning(
+            "Regenerating uncommitted groups from %s on resume because %s requires ephemeral gateway sampler state "
+            "(such as in-memory top-K candidates) that does not survive a gateway restart; preserving the checkpoint, "
+            "optimizer, auxiliary state and saved task draws.",
+            record.get("file"),
+            ", ".join(ephemeral_losses),
+        )
         return {}
     try:
         kept = read_kept(source.run_dir, record)

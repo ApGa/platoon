@@ -104,7 +104,8 @@ version when `assign` began.
    not say it (`group` among them), and under the workflow's own credit, since either would train every call on the
    agent's reward; an evaluation's group trains nothing, and runs. `keyed` reads spans.
 2. **Final advantages.** A group is credited once. A checkpoint that keeps a settled group keeps its advantages, and
-   the resume trains it with them; no estimator sees it again.
+   a resume that restores the group trains it with those advantages. If the resume has to regenerate kept groups
+   (for example with `score_centering`), it starts the estimators afresh so that no group counts twice.
 3. **State only in `settle`.** An estimator whose credit depends on the groups before (a running baseline) changes
    its state in `settle(group)`, a synchronous method the run calls as it files the group with those a full
    checkpoint keeps, never in `assign`; it gives the state as JSON data with `state()` and takes it back with
