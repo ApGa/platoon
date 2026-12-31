@@ -66,10 +66,11 @@ def _feeding(trainer: SavingTrainer, watchdog: Watchdog | None) -> Waiter:
 
 
 def checkpoint_kind_for_step(
-    steps_completed: int, save_every: int | None, recovery_every: int | None, *, start_step: int
+    steps_completed: int, save_every: int | None, recovery_every: int | None, *, start_step: int = 0
 ) -> str | None:
     """The checkpoint after ``steps_completed`` steps of the run (or of an independently stepping policy). Permanent
     milestones follow the same clock as their names. Recovery counts from the launch save at ``start_step``.
+    Fresh runs may omit ``start_step``. On resume, pass the saved step and keep ``steps_completed`` absolute.
     In precedence order:
 
     1. ``steps_completed % save_every == 0`` - ``"permanent"``, a full checkpoint
